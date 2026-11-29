@@ -14,6 +14,8 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.stats import sigma_clip
 
+from .const import REF_MAG_LOWER, REF_MAG_UPPER
+
 
 # separated from the photometry class. sort out self later.
 
@@ -204,8 +206,8 @@ def plot_zp(
 
     plt.axhline(y=zp, ls="-", lw=1, c="grey", zorder=1, label=f"ZP: {zp:.3f}+/-{zperr:.3f}")
     plt.axhspan(ymin=zp - zperr, ymax=zp + zperr, color="silver", alpha=0.5, zorder=0)
-    plt.axvspan(xmin=0, xmax=self.phot_conf.ref_mag_lower, color="silver", alpha=0.25, zorder=0)
-    plt.axvspan(xmin=self.phot_conf.ref_mag_upper, xmax=25, color="silver", alpha=0.25, zorder=0)
+    plt.axvspan(xmin=0, xmax=REF_MAG_LOWER, color="silver", alpha=0.25, zorder=0)
+    plt.axvspan(xmin=REF_MAG_UPPER, xmax=25, color="silver", alpha=0.25, zorder=0)
 
     plt.xlim([10, 20])
     plt.ylim([zp - 0.25, zp + 0.25])

@@ -25,7 +25,7 @@ DEBLEND_MINCONT  0.005#0.0001          # Minimum contrast parameter for deblendi
 CLEAN            Y#N              # Clean spurious detections? (Y or N)?
 CLEAN_PARAM      1.0            # Cleaning efficiency
  
-MASK_TYPE        CORRECT        # type of detection MASKing: can be one of
+MASK_TYPE        NONE #CORRECT  # type of detection MASKing: can be one of
                                 # NONE, BLANK or CORRECT
  
 #------------------------------ Photometry -----------------------------------
@@ -53,6 +53,8 @@ STARNNW_NAME     simple.nnw     # Neural-Network_Weight table filename
  
 BACK_SIZE        64#128             # Background mesh: <size> or <width>,<height>
 BACK_FILTERSIZE  3#10              # Background filter: <size> or <width>,<height>
+BACK_TYPE        AUTO          # AUTO or MANUAL
+BACK_VALUE       0.0           # Default background value in MANUAL mode
  
 BACKPHOTO_TYPE   GLOBAL #LOCAL         # can be GLOBAL or LOCAL
  

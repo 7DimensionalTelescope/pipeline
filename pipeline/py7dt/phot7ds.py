@@ -1,5 +1,7 @@
 import os
 
+from astropy.io import fits
+
 from ..config import CrossFilterConfiguration
 from ..const import REF_DIR, SEPP_CONFIG
 from ..const.crossfilter import CROSSFILTERPROCESS_REGISTRY, PHOT7DS_SPEC
@@ -16,6 +18,8 @@ def run_phot7ds(config_node, path, overwrite=False, thread_count=None):
     """Run phot7ds forced photometry on the white image; every output path comes from PathHandler."""
     from phot7ds import ensure_sepp_config, run_photometry
 
+    from ..photometry.utils import mean_sky_subtracted
+
     detection_image = collapse(atleast_1d(config_node.imcoadd.coadd_image), raise_error=True)
     science_images = list(config_node.input.coadd_images or config_node.imcoadd.input_images or [])
     obj = collapse(atleast_1d(path.name.obj), raise_error=True)
@@ -30,6 +34,7 @@ def run_phot7ds(config_node, path, overwrite=False, thread_count=None):
         sepp_config_file=str(ensure_sepp_config(SEPP_CONFIG)),
         # segmentation_filter=os.path.join(REF_DIR, "srcExt", "phot7ds.conv"),  # needs phot7ds branch segmentation-filter
         detection_label="7DT",
+        subtract_background=not all(mean_sky_subtracted(fits.getheader(image)) for image in science_images),
         overwrite=overwrite,
         thread_count=thread_count,
     )

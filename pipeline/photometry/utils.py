@@ -14,6 +14,7 @@ from ..const import EGAIN_2750, FILTERS, GAIA_REF_DIR, REF_DIR, ZP_MAX_AT
 from ..path.path import PathHandler
 
 if TYPE_CHECKING:
+    from photutils.background import Background2D
     from ..config._sciproc_stubs import CoaddPhotometryNode, DifferencePhotometryNode, SinglePhotometryNode
 
 
@@ -262,7 +263,9 @@ def aggregate_gaia_catalogs(target_coord, path_calibration_field: str = None, qu
     return all_reftbl
 
 
-def aggregate_tile_refcats(target_coord: SkyCoord, ref_cat_for_tile: Callable[[str], str], query_radius: float = 1.0) -> Table:
+def aggregate_tile_refcats(
+    target_coord: SkyCoord, ref_cat_for_tile: Callable[[str], str], query_radius: float = 1.0
+) -> Table:
     """Stack the RIS tile refcats within the radius, unique on source_id; empty Table without a tile file."""
     from ..utils.tile import get_ris_tiles_near
 
@@ -347,6 +350,63 @@ def rename_flux_radius_columns(table: Table) -> None:
             table.rename_column(old_key, f"FLUX_RADIUS_{round(fractions[i] * 100)}")
 
 
+def hotpants_regions(shape: tuple[int, int], nry: int, nrx: int) -> list[tuple[slice, slice]]:
+    """HOTPANTS -nry -nrx regions as (y, x) slices, in REGIONnn order; a shared edge pixel goes to the later region."""
+    starts = [[i * (n - 1) // nr for i in range(nr)] + [n] for n, nr in zip(shape, (nry, nrx))]
+    return [
+        (slice(y0, y1), slice(x0, x1))
+        for y0, y1 in zip(starts[0], starts[0][1:])
+        for x0, x1 in zip(starts[1], starts[1][1:])
+    ]
+
+
+def mesh_at_sources(table: Table, meshes: list[tuple[tuple[slice, slice], Background2D]]) -> np.ndarray:
+    """Mesh background at the pixel of each source's 1-indexed X_IMAGE, Y_IMAGE, from the nodes of its region."""
+    from scipy.ndimage import map_coordinates
+
+    height, width = (edge.stop for edge in meshes[-1][0])  # the last region ends at the frame's far corner
+    x = np.clip(np.rint(np.asarray(table["X_IMAGE"], float) - 1), 0, width - 1)
+    y = np.clip(np.rint(np.asarray(table["Y_IMAGE"], float) - 1), 0, height - 1)
+    level = np.full(len(table), np.nan)
+    for (rows, cols), mesh in meshes:
+        nodes = mesh.background_mesh
+        box_y, box_x = np.atleast_1d(mesh.box_size)
+        inside = (rows.start <= y) & (y < rows.stop) & (cols.start <= x) & (x < cols.stop)
+        yr, xr = y[inside] - rows.start, x[inside] - cols.start
+        region_level = map_coordinates(
+            nodes, [(yr + 0.5) / box_y - 0.5, (xr + 0.5) / box_x - 0.5], order=3, mode="reflect"
+        )
+        level[inside] = np.clip(region_level, np.min(nodes), np.max(nodes))
+    return level
+
+
+def kron_area(table: Table) -> np.ndarray:
+    """Pixels of the AUTO ellipse: pi KRON_RADIUS^2 A_IMAGE B_IMAGE."""
+    a_image, kron_radius = np.asarray(table["A_IMAGE"], float), np.asarray(table["KRON_RADIUS"], float)
+    return np.pi * kron_radius**2 * a_image**2 * (1 - np.asarray(table["ELLIPTICITY"], float))
+
+
+def refer_to_sky_level(table: Table, apertures: dict, level: np.ndarray) -> None:
+    """FLUX, MAG, MAGERR, SNR of each aperture on the sky level: F + A (BACKGROUND - level), in place."""
+    rows = np.isfinite(level)  # a row without a level keeps SExtractor's
+    delta = np.asarray(table["BACKGROUND"], float)[rows] - level[rows]
+    for aperture_key, (diameter, _) in apertures.items():
+        area = kron_area(table)[rows] if aperture_key == "AUTO" else np.pi * (diameter / 2) ** 2
+        flux = np.asarray(table[f"FLUX_{aperture_key}"], float)[rows] + area * delta
+        fluxerr = np.asarray(table[f"FLUXERR_{aperture_key}"], float)[rows]
+        positive = flux > 0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            table[f"MAG_{aperture_key}"][rows] = np.where(positive, -2.5 * np.log10(flux), 99.0)
+            table[f"MAGERR_{aperture_key}"][rows] = np.where(positive, 2.5 / np.log(10) * fluxerr / flux, 99.0)
+            table[f"SNR_{aperture_key}"][rows] = flux / fluxerr
+        table[f"FLUX_{aperture_key}"][rows] = flux
+
+
+def mean_sky_subtracted(header) -> bool:
+    """Coadd whose inputs all had the mean mesh subtracted: BACKEST MEAN, BACKTYPE DYNAMIC."""
+    return header.get("BACKEST") == "MEAN" and header.get("BACKTYPE") == "DYNAMIC"
+
+
 def get_aperture_suffix(aperture_key: str) -> str:
     """
     Such that
@@ -397,10 +457,11 @@ def get_sex_options(
     sex_options["-PIXEL_SCALE"] = str(pixscale)
     # sex_config["SEEING_FWHM"] = "2.0"  # only adds to confusion. defined in main.sex
 
-    for key in phot_conf.sex_vars.keys():
-        if phot_conf.sex_vars[key] is not None:
+    sex_vars = getattr(phot_conf, "sex_vars", None) or {}
+    for key in sex_vars.keys():
+        if sex_vars[key] is not None:
             key_name = key if key.startswith("-") else f"-{key}"
-            sex_options[key_name] = phot_conf.sex_vars[key]
+            sex_options[key_name] = sex_vars[key]
 
     # 	Add Weight Map (opt-in: weightless coadd photometry was deliberate)
     if getattr(phot_conf, "use_weight_map", False):

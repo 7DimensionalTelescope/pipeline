@@ -4,6 +4,7 @@ from astropy.io import fits
 from numba import njit, prange
 from ..calc.median import quickselect
 from ..path.path import PathHandler
+from ..photometry.const import CLASS_STAR_CUT
 import numpy as np
 import fitsio
 from ..cuda.weight_map import calc_weight as gpu_calc_weight
@@ -94,7 +95,7 @@ def source_mask_on_frame(catalog, header, logger=None):
         raise ValueError(f"No BACKSIG for the source mask of {os.path.basename(catalog)}; rerun single photometry")
     return build_source_mask(
         ellipses, (header["NAXIS2"], header["NAXIS1"]), skysig=skysig, star_scale=2.0,
-        galaxy_scale=2.5, class_star_cut=0.5, min_radius=3.0, logger=logger,
+        galaxy_scale=2.5, class_star_cut=CLASS_STAR_CUT, min_radius=3.0, logger=logger,
     )  # fmt: skip
 
 

@@ -110,10 +110,10 @@ def _invert(target, alpha):
     return (1.0 - weight) * at(lo) + weight * at(hi)
 
 
-def optimized_radius_for_point_sources_with_known_profile(flux, awin, skysig):
+def optimized_radius_for_point_sources_with_known_profile(flux, awin, skysig, k_thresh=K_THRESH):
     """Semi-major axis where the source's profile falls to the supplied sky noise / K_THRESH."""
     flux = np.maximum(np.asarray(flux, float), 1.0)
-    return _invert(float(skysig) / K_THRESH / flux, core_width(awin))
+    return _invert(float(skysig) / k_thresh / flux, core_width(awin))
 
 
 def _line_component(d, alpha, beta):

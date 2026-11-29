@@ -7,6 +7,7 @@ from astropy.table import Table
 from astropy.wcs import WCS
 
 from ..const.environ import REF_DIR
+from ..photometry.const import CLASS_STAR_CUT
 
 from .header_set import InputHeaderSet
 from ..io.ldac import read_catalog
@@ -206,7 +207,7 @@ def build_source_mask(
     skysig: float | None = None,
     star_scale: float = 2.0,
     galaxy_scale: float = 2.5,
-    class_star_cut: float = 0.1,
+    class_star_cut: float = CLASS_STAR_CUT,
     min_radius: float = 3.0,
     bright_flux_adu: float = 3.0e5,
     bright_radius_per_dex: float = 90.0,
@@ -493,9 +494,7 @@ def mesh_peak_cards(peak) -> dict:
     }
 
 
-def polynomial_background(
-    mesh: Background2D, degree: int, shape: tuple[int, int]
-) -> tuple[np.ndarray | float, int, float]:
+def polynomial_background(mesh: Background2D, degree: int, shape: tuple[int, int]) -> tuple[np.ndarray, int, float]:
     """Sigma-clipped least-squares polynomial sky through the surviving mesh nodes."""
     stats = mesh._bkg_stats  # pre-filter box statistics; released once background_mesh is read
     if stats is None:
@@ -524,8 +523,6 @@ def polynomial_background(
         if scale == 0 or clipped.sum() < len(terms) or np.array_equal(clipped, fitted):
             break
         keep = clipped
-    if degree == 0:
-        return float(coef[0]), int(fitted.sum()), float(np.std(residual[fitted]))
     matrix = np.zeros((degree + 1, degree + 1))
     for c, (i, j) in zip(coef, terms):
         matrix[j, i] = c
@@ -588,19 +585,6 @@ def noise_autocovariance(
     if window is None:
         window = sky_gpu.autocovariance(np, *args)
     return None if window is False else window
-
-
-def boxes_dropped(excluded, box_size: int, exclude_percentile: float) -> float:
-    """% of whole mesh boxes Background2D will drop and interpolate over; a lower bound.
-
-    Only the mask is counted here: photutils counts sigma-clipped pixels and edge padding toward
-    the same threshold, so the real figure is never smaller."""
-    box = int(box_size)
-    ny, nx = excluded.shape[0] // box, excluded.shape[1] // box
-    if ny == 0 or nx == 0:
-        return 0.0
-    frac = excluded[: ny * box, : nx * box].reshape(ny, box, nx, box).mean(axis=(1, 3))
-    return float((frac * 100 >= exclude_percentile).mean() * 100)
 
 
 def _parse_swarp_image_size(config_path: str) -> tuple[int, int]:

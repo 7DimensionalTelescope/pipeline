@@ -30,7 +30,7 @@ from ..services.database.image_qa import ImageQATable
 from ..services.checker import Checker, qa_criterion, stage_order
 
 from ..config.utils import get_key
-from ..utils import time_diff_in_seconds, force_symlink, collapse, get_basename
+from ..utils import time_diff_in_seconds, force_symlink, collapse
 from ..config import SciProcConfiguration
 from ..config.base import ConfigNode
 from .. import external
@@ -47,6 +47,22 @@ from ..const import (
     ENSURE_DB,
     FRAME_THREAD_THRESHOLD,
     FRAME_THREADS,
+)
+from ..const.crossfilter import WHITE_PHOTOMETRY_SPEC
+from .const import (
+    BACKPHOT_ANNULUS,
+    BACKPHOT_PIPEMESH,
+    BACKPHOT_UNCORR,
+    HOTPANTS_NRX,
+    HOTPANTS_NRY,
+    LOCAL_SKY_SEX_VARS,
+    MATCH_RADIUS,
+    MESH_SKY_SEX_VARS,
+    PHOTFRACTION,
+    QUERY_RADIUS,
+    REF_MAG_LOWER,
+    REF_MAG_UPPER,
+    REFCATNAME,
 )
 from ..const.sciproc import (
     COADD_PHOTOMETRY_SPEC,
@@ -86,6 +102,7 @@ from ..errors import (
 )
 
 from . import utils as phot_utils
+from . import local_sky
 from .plotting import plot_zp, plot_filter_check
 
 MIN_STDNUMB = qa_criterion("STDNUMB")["value"]  # science.json's `gte` floor: fewer ZP stars make EZP_AUTO meaningless
@@ -145,7 +162,7 @@ class Photometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
         self._photometry_mode = self._process_spec.photometry_mode
         self._process_error = self._process_errors[self._process_spec]
         phot_conf = getattr(self.config_node, self._process_spec.config_section)
-        self.ref_cat_type = ref_cat_type or phot_conf.refcatname
+        self.ref_cat_type = ref_cat_type or REFCATNAME
 
         if self._process_spec is SINGLE_PHOTOMETRY_SPEC:
             self.logger.process_error = self._process_error
@@ -256,7 +273,9 @@ class Photometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                     interim_notice = self.too_db.read_data_by_id(self.too_id).get("interim_notice")
 
                     if interim_notice == 0:
-                        self.too_db.send_interim_notice_email(self.too_id, dtype="coadd", finished_filter=self.image_info.filter)
+                        self.too_db.send_interim_notice_email(
+                            self.too_id, dtype="coadd", finished_filter=self.image_info.filter
+                        )
 
                     self.too_db.mark_completed(self.too_id)
                 return
@@ -268,6 +287,12 @@ class Photometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 raise self._process_error.EmptyInputAfterSanityRejectionError(
                     f"No input images found in {self._photometry_mode}."
                 )
+        if self._process_spec in (COADD_PHOTOMETRY_SPEC, WHITE_PHOTOMETRY_SPEC):
+            phot_conf = getattr(self.config_node, self._process_spec.config_section)
+            mesh_sky = self._process_spec is COADD_PHOTOMETRY_SPEC and all(
+                phot_utils.mean_sky_subtracted(fits.getheader(image)) for image in self.input_images
+            )
+            phot_conf.sex_vars = {**phot_conf.sex_vars, **(MESH_SKY_SEX_VARS if mesh_sky else LOCAL_SKY_SEX_VARS)}
         try:
             if self.queue:
                 self._run_parallel(overwrite=overwrite)
@@ -295,7 +320,9 @@ class Photometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 interim_notice = self.too_db.read_data_by_id(self.too_id).get("interim_notice")
 
                 if interim_notice == 0:
-                    self.too_db.send_interim_notice_email(self.too_id, dtype="difference", finished_filter=self.image_info.filter)
+                    self.too_db.send_interim_notice_email(
+                        self.too_id, dtype="difference", finished_filter=self.image_info.filter
+                    )
 
                 self.too_db.mark_completed(self.too_id)
 
@@ -452,7 +479,6 @@ class PhotometrySingle:
         self.phot_header.flux_calibration.REFCAT = self.ref_cat_type
         self.logger.debug(f"{self.name}: self.phot_header at PhotometrySingle.__init__(): {self.phot_header}")
 
-
         self.path = (
             parent_path.replace(input=self.input_image)
             if parent_path is not None
@@ -534,6 +560,20 @@ class PhotometrySingle:
             use_header_seeing = self._trust_header_seeing
             self.calculate_seeing(use_header_seeing=use_header_seeing, overwrite=overwrite)
             obs_src_table = self.photometry_with_sextractor(overwrite=overwrite)
+            if self._single_frame or self._difference_photometry:
+                phot_utils.rename_flux_radius_columns(obs_src_table)
+                mesh = self.measure_sky(overwrite=overwrite, catalog=obs_src_table)
+                level = np.full(len(obs_src_table), np.nan)
+                if mesh is not None:
+                    level = phot_utils.mesh_at_sources(obs_src_table, mesh)
+                    referred = np.asarray(obs_src_table["BACKGROUND_ANNULUS"], float) if self._single_frame else level
+                    phot_utils.refer_to_sky_level(
+                        obs_src_table, self.phot_header.flux_calibration.nominal_apertures, referred
+                    )
+                    self.phot_header.background.BACKPHOT = BACKPHOT_ANNULUS if self._single_frame else BACKPHOT_PIPEMESH
+                elif self._single_frame:
+                    local_sky.no_annulus_sky(obs_src_table)
+                obs_src_table["BACKGROUND_MESH"] = level
 
             if self._check_filter:
                 self.logger.info("Performing filter check")
@@ -588,13 +628,18 @@ class PhotometrySingle:
 
             self.write_catalog(obs_src_table)
             # off the written catalog, the one ImCoadd will re-read
-            self.measure_sky(overwrite=overwrite)
+            if not self._single_frame and not self._difference_photometry:
+                self.measure_sky(overwrite=overwrite)
             if not self._difference_photometry:
                 # a frame without sky keeps its ZP and SANITY, depth undefined; set self._reject_reason here to reject
                 background = self.phot_header.background
                 if not self.phot_header.finalize(self._single_frame) and background.sky:
                     self.logger.warning(f"No depth: BACKSIG {background.BACKSIG} is not positive; UL_n undefined")
                 self.update_image_header()
+            else:
+                update_padded_header_smart(
+                    self.input_image, {"BACKPHOT": self.phot_header.background.cards["BACKPHOT"]}
+                )
 
             self.logger.debug(MemoryMonitor.log_memory_usage)
             self.logger.info(
@@ -756,16 +801,11 @@ class PhotometrySingle:
             ref_src_table = Table.read(ref_cat)
         else:  # generate the ref_cat on the fly
 
-            if hasattr(self.phot_conf, "query_radius"):
-                query_radius = self.phot_conf.query_radius
-            else:
-                query_radius = 1.0
-
             target_coord = SkyCoord(self.image_info.racent, self.image_info.decent, unit="deg")
             ref_src_table = phot_utils.aggregate_tile_refcats(
                 target_coord,
                 lambda tile: self.path.photometry.get_ref_cat(tile, ref_cat_type=self.ref_cat_type),
-                query_radius=query_radius,
+                query_radius=QUERY_RADIUS,
             )
             if not len(ref_src_table):
                 raise self.logger.process_error.PrerequisiteNotMetError(
@@ -818,7 +858,7 @@ class PhotometrySingle:
         ref_src_table = self._load_ref_catalog(filters=filters)
 
         self.logger.debug("Matching sources with reference catalog.")
-        r = self.phot_conf.match_radius * u.arcsec
+        r = MATCH_RADIUS * u.arcsec
         # left join as the final catalog must contain all detections in the image
         post_match_table = match_two_catalogs(obs_src_table, ref_src_table, x1="ra", y1="dec", radius=r, join="left")
 
@@ -858,8 +898,8 @@ class PhotometrySingle:
         self.logger.debug(
             f"Filtering catalog with snr_cut: {snr_cut}, low_mag_cut: {low_mag_cut}, high_mag_cut: {high_mag_cut}"
         )
-        low_mag_cut = low_mag_cut or self.phot_conf.ref_mag_lower
-        high_mag_cut = high_mag_cut or self.phot_conf.ref_mag_upper
+        low_mag_cut = low_mag_cut or REF_MAG_LOWER
+        high_mag_cut = high_mag_cut or REF_MAG_UPPER
 
         phot_header = phot_header or self.phot_header
 
@@ -874,8 +914,8 @@ class PhotometrySingle:
             np.array(post_match_table["Y_IMAGE"], dtype=np.float32),
             self.image_info.xcent,
             self.image_info.ycent,
-            self.phot_conf.photfraction * self.image_info.naxis1 / 2,
-            self.phot_conf.photfraction * self.image_info.naxis1 / 2,  # originally naxis2, changed to circle
+            PHOTFRACTION * self.image_info.naxis1 / 2,
+            PHOTFRACTION * self.image_info.naxis1 / 2,  # originally naxis2, changed to circle
         )
 
         post_match_table = phot_utils.filter_table(post_match_table, "FLAGS", 0)
@@ -932,6 +972,9 @@ class PhotometrySingle:
             peeing=self.phot_header.basic_sextractor.PEEING,
             pixscale=self.image_info.pixscale,
             satur_level=satur_level,
+        )
+        self.phot_header.background.BACKPHOT = (
+            BACKPHOT_PIPEMESH if sex_options.get("-BACK_TYPE") == "MANUAL" else BACKPHOT_UNCORR
         )
 
         # If hot pixels are present, do not convolve the image
@@ -991,7 +1034,9 @@ class PhotometrySingle:
 
         return obs_src_table
 
-    def measure_sky(self, overwrite: bool = True, phot_header: PhotometryHeader = None) -> None:
+    def measure_sky(
+        self, overwrite: bool = True, phot_header: PhotometryHeader = None, catalog: Table | None = None
+    ) -> Any:
         """Re-derive the sky level and noise on the pixels the source mask leaves, and record the fraction used.
 
         Below ``imcoadd.background.dequantize_background_below`` ADU of SKYVAL (the steppy regime, where the box median snaps to the ADC
@@ -1019,15 +1064,16 @@ class PhotometrySingle:
 
         phot_header = phot_header or self.phot_header
         basic, background = phot_header.basic_sextractor, phot_header.background
-        if self._difference_photometry:  # a residual image has no sky of its own to publish
-            return
         if (
-            not overwrite
+            not self._single_frame
+            and not self._difference_photometry
+            and not overwrite
             and background.BACKSIG is not None
             and background.SRCFRAC is not None
             and background.BACKSCL == RESIDUAL_BOX_SIZE
             and all(getattr(background, key.upper()) is not None for key in RESIDUAL_KEYS)
-            and (self._single_frame or (background.covariance_complete and self._acf_current()))
+            and background.covariance_complete
+            and self._acf_current()
         ):
             self.logger.debug("Off-source sky already on the frame; keeping it")
             background.sky = background.covariance = True
@@ -1036,13 +1082,14 @@ class PhotometrySingle:
             self.logger.warning("No SKYSIG to set the mask threshold with; skipping the off-source sky measurement")
             return
         start_time = time.time()
-        catalog = self.path.photometry.final_catalog
+        if catalog is None:
+            catalog = self.path.photometry.final_catalog
         data, header = fits.getdata(self.input_image, header=True, memmap=False)
         data = np.ascontiguousarray(data, dtype=np.float32)
         # the identity-WCS call is what recovers B_IMAGE from ELLIPTICITY; main.param comments B_IMAGE out
         ellipses = source_ellipses_on_frame(catalog, header, header, logger=self.logger)
         if ellipses is None:
-            self.logger.warning(f"{get_basename(catalog)} lacks the ellipse columns; no off-source sky measured")
+            self.logger.warning(f"The catalog of {self.name} lacks the ellipse columns; no off-source sky measured")
             return
         sources = build_source_mask(ellipses, data.shape, skysig=basic.SKYSIG, logger=self.logger)
         # no_data = data == 0  # dead columns and overscan; a single carries no reprojection padding
@@ -1066,10 +1113,12 @@ class PhotometrySingle:
             if not have_coverage and (header.get("NNANFILL", 0) or header.get("NNANEDGE", 0)):
                 self.logger.warning("No coverage product to locate filled coadd pixels; no off-source sky measured")
                 return
+        bad = np.zeros(data.shape, dtype=bool)
         if not is_coadd:  # a coadd has no detector bad-pixel mask
             try:
                 bpm, bpm_header = fits.getdata(PathHandler.get_bpmask(header), header=True, memmap=False)
-                excluded = sources | (bpm == int(bpm_header.get("BADPIX", 1)))
+                bad = bpm == int(bpm_header.get("BADPIX", 1))
+                excluded = sources | bad
                 del bpm  # do not hold the full-frame mask through the mesh fit
             except Exception as e:
                 self.logger.warning(f"No bad-pixel mask for {self.name} ({e}); sky statistics include bad pixels")
@@ -1079,9 +1128,15 @@ class PhotometrySingle:
         if estimator not in ("mean", "mmm"):
             raise ValueError(f"Invalid imcoadd.background.estimator: {estimator!r} (expected 'mean' or 'mmm')")
         backfrac, crowded = float((~excluded & ~no_data).mean()), mesh["crowded_backfrac"]
-        if is_coadd and header.get("BACKEST") in ("MEAN", "MMM"):
+        if self._difference_photometry:
+            no_data |= data == 0  # ImSubtract's mask_unsubtracted zeroes what the science or the reference lacks
+            backfrac = float((~excluded)[~no_data].mean())
+            if estimator != "mean" or (crowded is not None and backfrac < crowded):
+                self.logger.info(f"No mean mesh: estimator {estimator!r}, unmasked valid fraction {backfrac:.4f}")
+                return
+        elif is_coadd and header.get("BACKEST") in ("MEAN", "MMM"):
             estimator = header["BACKEST"].lower()
-        elif not is_coadd and estimator == "mean" and crowded is not None and backfrac < crowded:
+        elif not is_coadd and estimator == "mean" and crowded is not None and round(backfrac, 4) < crowded:
             self.logger.info(f"Crowded field: BACKFRAC {backfrac:.4f} < crowded_backfrac {crowded}; 'mmm' mesh")
             estimator = "mmm"
         dequantized = (
@@ -1092,23 +1147,29 @@ class PhotometrySingle:
         )
         ksq = float(np.sum(DEQUANT_KERNEL**2)) if dequantized else 1.0
         clip_floor = rts_clip_floor(header, self.logger)
+        nry, nrx = (HOTPANTS_NRY, HOTPANTS_NRX) if self._difference_photometry else (1, 1)
+        meshes = []
         try:
-            fitted = background_mesh(
-                dequantize(data) if dequantized else data,
-                mask=excluded,
-                coverage_mask=no_data,
-                box_size=mesh["box_size"],
-                filter_size=mesh["filter_size"],
-                exclude_percentile=mesh["exclude_percentile"],
-                estimator=estimator,
-                clip_floor=clip_floor,
-                logger=self.logger,
-            )
+            for region in phot_utils.hotpants_regions(data.shape, nry, nrx):
+                fitted = background_mesh(
+                    (dequantize(data) if dequantized else data)[region],
+                    mask=excluded[region],
+                    coverage_mask=no_data[region],
+                    box_size=mesh["box_size"],
+                    filter_size=mesh["filter_size"],
+                    exclude_percentile=mesh["exclude_percentile"],
+                    estimator=estimator,
+                    clip_floor=clip_floor,
+                    logger=self.logger,
+                )
+                meshes.append((region, fitted))
         except (
             ValueError
         ) as e:  # no mesh box survives the source mask: a crowded field has no off-source sky to publish
             self.logger.warning(f"Off-source sky not measured: {e}")
             return
+        if self._difference_photometry:  # a residual image has no sky of its own to publish
+            return meshes
         background.BACKVAL = float(fitted.background_median)
         background.BACKEST = header.get("BACKEST") if is_coadd else estimator.upper()
         background.DEQUANT, background.BACKKSQ = dequantized, round(ksq, 5)
@@ -1166,6 +1227,10 @@ class PhotometrySingle:
             f"(SExtractor SKYVAL {basic.SKYVAL}, "
             f"SKYSIG {basic.SKYSIG}) in {time_diff_in_seconds(start_time)} seconds"
         )
+        if self._single_frame and estimator == "mean":
+            aperture_radius = phot_header.flux_calibration.nominal_apertures["APER_5"][0] / 2
+            local_sky.annulus_sky(catalog, ellipses, data, bad, basic.SKYSIG, clip_floor, aperture_radius, self.logger)
+        return meshes if estimator == "mean" else None
 
     @staticmethod
     def _noise_reference(header, fitted, is_coadd: bool) -> dict | None:
@@ -2207,6 +2272,7 @@ class Background(HeaderBlock):
         self.cov = {}  # aperture suffix n -> COV_n
         self.sky = self.covariance = False  # measured in this run, or the header's kept
         self.finalized = False  # the run has decided both; no UL_n or COV_n is written before
+        self.BACKPHOT = None  # not an annotated card: never loaded from the header
 
     def load(self, keys: dict) -> None:
         super().load(keys)
@@ -2244,8 +2310,9 @@ class Background(HeaderBlock):
 
         misc_dict = {
             "BACKSIG": (float(f"{self.BACKSIG:.6g}") if self.BACKSIG is not None else None, "SKY SIGMA OFF SOURCE"),
-            "BACKVAL": (round(self.BACKVAL, 6) if self.BACKVAL is not None else None, "SKY MEDIAN OFF SOURCE"),
-            "BACKEST": (self.BACKEST, "Sky mesh box estimator"),
+            "BACKVAL": (round(self.BACKVAL, 6) if self.BACKVAL is not None else None, "Sky level, sources masked; estimator: BACKEST"),
+            "BACKEST": (self.BACKEST, "10-NMAD-clipped mean (default) or MMM (crowded)"),
+            "BACKPHOT": (self.BACKPHOT, "Mean correction of the catalog sky level"),
             "DEQUANT": (self.DEQUANT, "Sky mesh fitted on the dequantized copy"),
             "BACKKSQ": (self.BACKKSQ, "sum k^2 of that kernel"),
             "BACKFRAC": (self.BACKFRAC, "Fraction of pixels used for the sky estimate"),

@@ -404,6 +404,7 @@ class ImSubtract(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 header["PIPE_VER"] = (str(__version__), "Last Run Sciproc Pipeline Version")
 
                 from ..preprocess.utils import add_image_id, get_image_id
+                from ..utils.header import remove_padded_header_key
 
                 # direct parents; IMG cards here are inherited from the science image
                 for prefix, comment, image in (
@@ -416,6 +417,7 @@ class ImSubtract(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                         header[f"{prefix}IID"] = (image_id, f"IMAGEID of {prefix}IMG")
 
                 add_image_id(header)  # fresh id so the diff never inherits the science image's IMAGEID
+                remove_padded_header_key(header, "BACKPHOT")  # the science catalog's sky level, not the diff's
                 hdul.flush()
 
     def plot_subtracted_image(self):

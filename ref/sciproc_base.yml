@@ -95,14 +95,6 @@ single_photometry:
   runtime_version:
   use_weight_map: False  # attach <image>_weight.fits as MAP_WEIGHT; off = historical weightless photometry
   ref_cat:  # for RIS tiles
-  query_radius: 1.0  # deg
-  match_radius: 1.0  # arcsec
-  photfraction: 0.75
-  refcatname: GaiaXP
-  refqueryradius: 0.9
-  ref_mag_lower: 12
-  ref_mag_upper: 17.5
-  ref_mag_err_upper: 0.05
   flagcut: 0
   check: False
   filters_to_check:
@@ -114,9 +106,6 @@ single_photometry:
     color_term: false
     min_stars: 15
   satur_margin: 0.99  # factor multiplied to the propagated hardware upper limit
-  sex_vars:  # only non-empty keys are passed to SExtractor; empty inherits ref/srcExt/main.sex
-    DETECT_THRESH:
-    DEBLEND_MINCONT:
   satellite_mask:  # singles only; skipped when NTRAILPX = 0 is already on the frame
     enabled: true
     threshold_scale: 1.0
@@ -147,17 +136,15 @@ imcoadd:
   device: 0
   zp_key: 'ZP_AUTO'
   zpscale: True
-  bkgsub_type: 'dynamic'  # 'none' (or false) | 'constant' | 'dynamic' | 'linear' | 'quadratic' | 'cubic' | 'individual'; leave empty for auto; under reproject-first the model comes off each detector-grid frame before SWarp
+  bkgsub_type: 'dynamic'  # 'none' (or false) | 'constant' | 'dynamic' | 'linear' | 'quadratic' | 'cubic'; under reproject-first the model comes off each detector-grid frame before SWarp
   background:  # photutils Background2D mesh; the source mask is per-pixel and no value here enters it
     box_size: 128
     filter_size: 3  # median filter over this many mesh nodes per axis
     exclude_percentile: 50  # a box losing this % of its pixels is dropped and refilled from its 10 nearest nodes
-    min_usable: 20  # below this % of the frame left unmasked, the frame takes a constant sky instead
-    max_dropped_boxes: 50  # above this % of dropped mesh boxes, the frame takes a constant sky instead
     estimator: 'mean'  # 'mean' (box mean after one 10 NMAD cut about its median) | 'mmm' (3 median - 2 mean after a 3-sigma clip)
     crowded_backfrac: 0.2  # a single whose BACKFRAC (frame fraction left for the sky by the masks) is below this keeps 'mmm' under 'mean'
     dequantize_background_below: 60  # [ADU] 'mmm' only: SKYVAL below which the mesh is fitted on the dequantized copy (ADC-lattice snapping of the box median, tripled by MMM; measured gone by ~50 ADU): Photometry's BACKVAL/BACKSIG and ImCoadd's detector-grid model both gate on it
-  source_mask: True  # False, True or 'iterative'; only affects dynamic bkgsub
+  source_mask: True  # True or 'iterative'; only affects dynamic bkgsub
   dump_source_masks: false  # retain source masks beside config under source_masks/config_stem
   output_weight_map: true  # write the coadd weight product
   output_single_weight_maps: true  # write <single>_weight.fits, each single's smooth weight before reprojection (lossy GZIP_2, ~1.3 %)
@@ -199,14 +186,6 @@ coadd_photometry:
   runtime_version:
   use_weight_map: False  # attach <image>_weight.fits as MAP_WEIGHT; off = historical weightless photometry
   ref_cat:  # for RIS tiles
-  query_radius: 1.0  # deg
-  match_radius: 1.0  # arcsec
-  photfraction: 0.75
-  refcatname: GaiaXP
-  refqueryradius: 0.9
-  ref_mag_lower: 12
-  ref_mag_upper: 17.5
-  ref_mag_err_upper: 0.05
   flagcut: 0
   check: False
   filters_to_check:
@@ -219,8 +198,9 @@ coadd_photometry:
     min_stars: 15
   satur_margin: 0.99  # factor multiplied to the propagated hardware upper limit
   sex_vars:  # only non-empty keys are passed to SExtractor; empty inherits ref/srcExt/main.sex
-    DETECT_THRESH:
-    DEBLEND_MINCONT:
+    BACK_TYPE: MANUAL
+    BACK_VALUE: 0
+    BACKPHOTO_TYPE: GLOBAL
   satellite_mask:  # singles only; skipped when NTRAILPX = 0 is already on the frame
     enabled: true
     threshold_scale: 1.0
@@ -237,14 +217,6 @@ difference_photometry:
   runtime_version:
   use_weight_map: False  # attach <image>_weight.fits as MAP_WEIGHT; off = historical weightless photometry
   ref_cat:  # for RIS tiles
-  query_radius: 1.0  # deg
-  match_radius: 1.0  # arcsec
-  photfraction: 0.75
-  refcatname: GaiaXP
-  refqueryradius: 0.9
-  ref_mag_lower: 12
-  ref_mag_upper: 17.5
-  ref_mag_err_upper: 0.05
   flagcut: 0
   check: False
   filters_to_check:
@@ -256,9 +228,6 @@ difference_photometry:
     color_term: false
     min_stars: 15
   satur_margin: 0.99  # factor multiplied to the propagated hardware upper limit
-  sex_vars:  # only non-empty keys are passed to SExtractor; empty inherits ref/srcExt/main.sex
-    DETECT_THRESH:
-    DEBLEND_MINCONT:
   satellite_mask:  # singles only; skipped when NTRAILPX = 0 is already on the frame
     enabled: true
     threshold_scale: 1.0

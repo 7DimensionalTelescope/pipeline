@@ -12,6 +12,7 @@ from .path.path import PathHandler
 from .services.logger import Logger
 from .const.environ import REF_DIR, SEXTRACTOR_COMMAND, SWARP_COMMAND
 from .const.observation import IMAGE_SIZE_X, IMAGE_SIZE_Y
+from .photometry.const import HOTPANTS_NRX, HOTPANTS_NRY
 from .utils import add_suffix, force_symlink, swap_ext, read_text_file, ansi_clean, strip_ansi
 from .utils.header import fitsrec_to_header
 
@@ -904,8 +905,8 @@ def hotpants(
     tu = tu or 60000000
 
     # x, y = 10200, 6800 for 7DT C3 images
-    nrx = nrx or 3
-    nry = nry or 2
+    nrx = nrx or HOTPANTS_NRX
+    nry = nry or HOTPANTS_NRY
     # nrx, nry = 1, 1
     # nrx, nry = 6, 4
 

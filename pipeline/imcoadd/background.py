@@ -7,6 +7,7 @@ import numpy as np
 from astropy.io import fits
 
 from ..config.utils import get_key
+from ..photometry.const import CLASS_STAR_CUT
 from ..path.path import PathHandler
 from ..services.logger import Logger
 from ..services.utils import conservative_worker_count
@@ -18,7 +19,6 @@ from .coadd_plan import CoaddPlan
 from .plotting import plot_background, plot_source_mask
 from .header_set import InputHeaderSet
 from .storage import IntermediateStorage
-
 
 if TYPE_CHECKING:
     from ..config._crossfilter_stubs import CrossFilterNode
@@ -62,7 +62,6 @@ class BackgroundMixin:
         self,
         input_images: list[str] | None = None,
         ignore_steppy_flag: bool = False,
-        skyval_cut: float = 40,
         mask_out_of_fov: bool = False,
         mask_sources: bool | str = False,
         fov_masks: list | None = None,
@@ -99,7 +98,7 @@ class BackgroundMixin:
         skysigmas = [value for value, _ in sky_sigmas]
         self.logger.debug(f"Sky level from {_key_tally(sky_levels)}; sky noise from {_key_tally(sky_sigmas)}")
         methods = self.bkgsub_methods()
-        requested, types = self._resolve_bkgsub_types(skyvalues, skyval_cut)
+        requested, types = self._resolve_bkgsub_types(len(skyvalues))
         before = self.plan.background_before_reprojection
         if before:  # the model came off the detector-grid frame; each frame's routine is what that step decided
             types = [
@@ -114,9 +113,9 @@ class BackgroundMixin:
         for hdr, btype in zip(self.input_headers, types):
             hdr["BACKTYPE"] = (btype.upper(), "Background subtraction type")
             if btype != "none":
-                hdr["BACKEST"] = (self._frame_estimator(hdr).upper(), "Sky mesh box estimator")
+                hdr["BACKEST"] = (self._frame_estimator(hdr).upper(), "10-NMAD-clipped mean (default) or MMM (crowded)")
 
-        any_mesh = any(map(self._uses_mesh, types))
+        any_mesh = any(map(self._needs_mesh_nodes, types))
         source_mask_images = (
             factory.stage_images(input_images, "srcmask", self.storage.source_mask_dir)
             if mask_sources
@@ -182,7 +181,6 @@ class BackgroundMixin:
                 fov_valid = self._fov_valid(data, get_basename(inim))
             exclude = None
             qa_mask = None
-            scalar = False
             if src_mask is not None and not before:  # the detector-grid step painted the mask and measured the residual
                 sources, valid, usable = self._source_mask(
                     inim, header, fov_valid, src_mask, skysig=skysigma,
@@ -191,7 +189,6 @@ class BackgroundMixin:
                 if sources is None:
                     if not before:
                         btype = self._fall_back_to_constant(i, inim, btype, skyvalue, "no source mask")
-                        scalar = btype == "constant"
                 else:
                     exclude = sources
                     qa_mask = sources
@@ -211,14 +208,14 @@ class BackgroundMixin:
                 if self.plan.satellite_mask_enabled:  # absent card = never evaluated, 0 = evaluated and clear
                     card = (int(trail.sum()), "Pixels masked as satellite trail")
                     header["NTRAILPX"], self.input_headers[i]["NTRAILPX"] = card, card
-            if self._uses_mesh(btype) and exclude is not None and not before:
+            if self._needs_mesh_nodes(btype) and exclude is not None and not before:
                 btype = self._crowding_fallback(i, inim, exclude, fov_valid, btype, skyvalue)
             if not before:
                 frac_card = (self._usable_fraction(exclude, fov_valid), "Fraction of pixels used for the sky estimate")
                 header["BACKFRAC"], self.input_headers[i]["BACKFRAC"] = frac_card, frac_card
             elif self.input_headers[i].get("BACKFRAC") is not None:  # the detector-grid fit's card
                 header["BACKFRAC"] = (self.input_headers[i]["BACKFRAC"], "Fraction of pixels used for the sky estimate")
-            routine = self._no_bkgsub if before else self._const_bkgsub if scalar else methods[btype]
+            routine = self._no_bkgsub if before else methods[btype]
             is_steppy = routine(
                 inim,
                 outim,
@@ -271,7 +268,7 @@ class BackgroundMixin:
                 if (
                     kept_type
                     and kept_type != types[i].upper()
-                    and not (self._uses_mesh(types[i]) and kept_type == "CONSTANT")
+                    and not (self._needs_mesh_nodes(types[i]) and kept_type == "CONSTANT")
                 ):
                     self.logger.info(
                         f"{get_basename(job[1])} was made with BACKTYPE={kept_type}, this run wants "
@@ -324,7 +321,7 @@ class BackgroundMixin:
         return methods
 
     @staticmethod
-    def _uses_mesh(btype: str) -> bool:
+    def _needs_mesh_nodes(btype: str) -> bool:
         """Mesh routines: dynamic and the polynomial surfaces."""
         return btype == "dynamic" or btype in BACKGROUND_POLYNOMIAL_DEGREES
 
@@ -332,7 +329,7 @@ class BackgroundMixin:
         """The frame's mesh estimator: its BACKEST, else the plan's."""
         return {"MEAN": "mean", "MMM": "mmm"}.get(header.get("BACKEST"), self.plan.background_estimator)
 
-    def _sky_model(self, mesh, btype: str, shape) -> tuple[np.ndarray | float, str]:
+    def _sky_model(self, mesh, btype: str, shape) -> tuple[np.ndarray, str]:
         """Frame-sized sky model of a mesh routine, and its plot note."""
         degree = BACKGROUND_POLYNOMIAL_DEGREES.get(btype)
         if degree is None:
@@ -365,7 +362,7 @@ class BackgroundMixin:
         self._write_background_output(outim, _data, _hdr)
         return False
 
-    def _resolve_bkgsub_types(self, skyvalues, skyval_cut: float = 40) -> tuple[str, list[str]]:
+    def _resolve_bkgsub_types(self, n_frames: int) -> tuple[str, list[str]]:
         """The configured background routine, validated and written back, and the routine of each frame."""
         methods = self.bkgsub_methods()
         requested = get_key(self.config_node.imcoadd, "bkgsub_type")
@@ -373,30 +370,10 @@ class BackgroundMixin:
             requested = "none"  # YAML `false` spells the same switch as 'none'; empty stays auto
         elif requested:
             requested = str(requested).lower()
-        else:
-            requested = self._default_bkgsub_type(skyvalues, skyval_cut)
-            self.logger.debug(f"bkgsub_type unset; filled in as {requested!r} for the group")
-        if requested != "individual" and requested not in methods:
-            raise ValueError(
-                f"bkgsub_type: {requested!r} is invalid (expected 'individual' or one of {sorted(methods)})"
-            )
-        types = [self._resolve_bkgsub_type(requested, sv, skyval_cut) for sv in skyvalues]
+        if requested not in methods:
+            raise ValueError(f"Invalid imcoadd.bkgsub_type: {requested!r} (expected false or one of {sorted(methods)})")
         self.config_node.imcoadd.bkgsub_type = requested
-        return requested, types
-
-    def _default_bkgsub_type(self, skyvalues, skyval_cut: float) -> str:
-        """Choose one background routine for a group without an explicit setting."""
-        return "constant" if any(sv is not None and sv < skyval_cut for sv in skyvalues) else "dynamic"
-
-    def _resolve_bkgsub_type(self, requested: str, skyval, skyval_cut: float) -> str:
-        """Which routine one image gets. Only 'individual' decides per image."""
-        if requested != "individual":
-            return requested
-        if skyval is None:
-            return "dynamic"
-        # a nearly-empty sky quantises into a step-like mesh background, so prefer the
-        # scalar SKYVAL there
-        return "constant" if skyval < skyval_cut else "dynamic"
+        return requested, [requested] * n_frames
 
     @staticmethod
     def _usable_fraction(exclude: np.ndarray | None, fov_valid: np.ndarray | None) -> float:
@@ -419,23 +396,16 @@ class BackgroundMixin:
 
     def _crowding_fallback(self, index: int, inim: str, exclude, fov_valid, btype: str, skyvalue=None) -> str:
         """Constant sky when the mesh would be mostly interpolated: too little frame left, or too many boxes dropped."""
-        from .utils import boxes_dropped
-
-        if btype == "constant":
+        cut = self.plan.background_crowded_backfrac
+        if cut is None:
             return btype
-        plan = self.plan
-        usable = 100 * self._usable_fraction(exclude, fov_valid)
-        excluded = exclude if fov_valid is None else (exclude | ~fov_valid)
-        dropped = boxes_dropped(excluded, plan.background_box_size, plan.background_exclude_percentile)
-        if usable >= plan.background_min_usable and dropped <= plan.background_max_dropped_boxes:
+        backfrac, source = self.input_headers[index].get("BACKFRAC"), "single's card"
+        if backfrac is None:
+            backfrac, source = self._usable_fraction(exclude, fov_valid), "no card; ImCoadd's masks"
+        if backfrac >= cut:
             return btype
         return self._fall_back_to_constant(
-            index,
-            inim,
-            btype,
-            skyvalue,
-            f"{usable:.0f}% of the frame usable and {dropped:.0f}% of the mesh boxes dropped "
-            f"(limits {plan.background_min_usable:g}% and {plan.background_max_dropped_boxes:g}%)",
+            index, inim, btype, skyvalue, f"BACKFRAC {backfrac:.4f} ({source}) < crowded_backfrac {cut:g}"
         )
 
     def _source_mask(
@@ -447,7 +417,7 @@ class BackgroundMixin:
         skysig: float | None = None,
         star_scale: float = 2.0,
         galaxy_scale: float = 2.5,
-        class_star_cut: float = 0.5,
+        class_star_cut: float = CLASS_STAR_CUT,
         min_radius: float = 3.0,
         photometry_catalog: str | None = None,
         source_image: str | None = None,
@@ -573,7 +543,6 @@ class BackgroundMixin:
         skyval,
         data=None,
         header=None,
-        skyval_cut=40,
         fov_valid=None,
         quality_mask=None,
         **kwargs,
@@ -589,8 +558,6 @@ class BackgroundMixin:
                 if not self.overwrite:
                     self.logger.info(f"Background subtraction result exists; skipping: {get_basename(outim)}")
                     return
-
-        is_steppy = skyval < skyval_cut
 
         _data, _hdr = self._read_frame(inim, data, header)
         _hdr["BACKTYPE"] = ("CONSTANT", "Background subtraction type")
@@ -644,10 +611,6 @@ class BackgroundMixin:
             return self._const_bkgsub(inim, outim, skyval=skyval, data=_data, header=_hdr,
                                       fov_valid=fov_valid, quality_mask=quality_mask, qa_mask=kwargs.get("qa_mask"),
                                       qa_coverage=kwargs.get("qa_coverage", fov_valid))  # fmt: skip
-        if np.ndim(bkg_data) == 0:  # degree 0: a scalar sky, subtracted as the constant routine does
-            return self._const_bkgsub(inim, outim, skyval=bkg_data, data=_data, header=_hdr,
-                                      fov_valid=fov_valid, quality_mask=quality_mask, qa_mask=kwargs.get("qa_mask"),
-                                      qa_coverage=kwargs.get("qa_coverage", fov_valid))  # fmt: skip
         if fov_valid is not None:
             bkg_data[~fov_valid] = 0.0  # the model map and its plot stop at the footprint, as the zoomed mesh does
         if self.plan.output_sky_rms_map:
@@ -696,10 +659,9 @@ class BackgroundMixin:
 
         # return is_steppy
 
-    def prepare_background_before_reprojection(self, skyval_cut: float = 40) -> None:
+    def prepare_background_before_reprojection(self) -> None:
         """Decide each frame's routine for the detector-grid subtraction, from the same cards bkgsub reads."""
-        skyvalues = [value for value, _ in self.input_headers.values_any_with_key("BACKVAL", "SKYVAL")]
-        requested, types = self._resolve_bkgsub_types(skyvalues, skyval_cut)
+        requested, types = self._resolve_bkgsub_types(len(self.input_headers))
         self._prereprojection_types = dict(zip(self.input_headers.names, types))
         self._prereprojection_done = {}
         self._prereprojection_models = []
@@ -714,7 +676,7 @@ class BackgroundMixin:
         routine = self._prereprojection_types.get(get_basename(single))
         return (
             f"{routine}/{plan.background_box_size}/{plan.background_filter_size}/{plan.background_exclude_percentile:g}/"
-            f"{plan.background_min_usable:g}/{plan.background_max_dropped_boxes:g}/{plan.dequantize_background_below:g}"
+            f"{plan.background_crowded_backfrac}/{plan.dequantize_background_below:g}"
             f"/{self._frame_estimator(self.input_headers[get_basename(single)])}"
         )
 
@@ -733,19 +695,18 @@ class BackgroundMixin:
         skyval = header.get("BACKVAL")
         if skyval is None:
             skyval = header.get("SKYVAL")
-        exclude, scalar = hole, False
-        if self._uses_mesh(btype) and plan.source_mask:
+        exclude = hole
+        if self._needs_mesh_nodes(btype):
             if sources is None and catalog:
                 sources = source_mask_on_frame(catalog, header, self.logger)
             if sources is None:
                 btype = self._fall_back_to_constant(name, single, btype, skyval, "no source mask")
-                scalar = btype == "constant"
             else:
                 exclude = sources if hole is None else (sources | hole)
                 btype = self._crowding_fallback(name, single, exclude, None, btype, skyval)
-        model, note, peak = None, "", None
+        model, note = None, ""
         estimator = self._frame_estimator(header)
-        if self._uses_mesh(btype) and not scalar:
+        if self._needs_mesh_nodes(btype):
             try:
                 # the frame as measured: a bad pixel would leak into its neighbours through the dequantizing kernel
                 source = data if hole is None or skyval is None else np.where(hole, np.float32(skyval), data)
@@ -769,7 +730,7 @@ class BackgroundMixin:
                     raise
                 self.logger.warning(f"{name}: no mesh model ({e}); constant background instead")
                 btype = "constant"
-        if btype == "constant" and peak is None:
+        if btype == "constant":
             model = skyval
         self._prereprojection_done[name] = btype  # bkgsub routes and stamps from what this frame actually got
         cards = {
@@ -778,7 +739,7 @@ class BackgroundMixin:
             "BKGMESH": (self._prereprojection_fingerprint(single), "Detector-grid sky fit: routine and mesh keys"),
             "BACKFRAC": (self._usable_fraction(exclude, None), "Fraction of pixels used for the sky estimate"),
         }
-        if peak is not None:
+        if self._needs_mesh_nodes(btype):
             cards.update(mesh_peak_cards(peak))
         header.update(cards)
         self.input_headers[name].update(cards)

@@ -65,20 +65,11 @@ if TYPE_CHECKING:
         runtime_version: Any
         use_weight_map: bool
         ref_cat: Any
-        query_radius: float
-        match_radius: float
-        photfraction: float
-        refcatname: str
-        refqueryradius: float
-        ref_mag_lower: int
-        ref_mag_upper: float
-        ref_mag_err_upper: float
         flagcut: int
         check: bool
         filters_to_check: Any
         filter_check: dict
         satur_margin: float
-        sex_vars: dict
         satellite_mask: dict
 
     class ImcoaddNode(ConfigNode):
@@ -141,14 +132,6 @@ if TYPE_CHECKING:
         runtime_version: Any
         use_weight_map: bool
         ref_cat: Any
-        query_radius: float
-        match_radius: float
-        photfraction: float
-        refcatname: str
-        refqueryradius: float
-        ref_mag_lower: int
-        ref_mag_upper: float
-        ref_mag_err_upper: float
         flagcut: int
         check: bool
         filters_to_check: Any
@@ -167,20 +150,11 @@ if TYPE_CHECKING:
         runtime_version: Any
         use_weight_map: bool
         ref_cat: Any
-        query_radius: float
-        match_radius: float
-        photfraction: float
-        refcatname: str
-        refqueryradius: float
-        ref_mag_lower: int
-        ref_mag_upper: float
-        ref_mag_err_upper: float
         flagcut: int
         check: bool
         filters_to_check: Any
         filter_check: dict
         satur_margin: float
-        sex_vars: dict
         satellite_mask: dict
 
     class SciProcNode(ConfigNode):

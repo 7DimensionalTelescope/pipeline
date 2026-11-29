@@ -79,8 +79,7 @@ class CoaddPlan:
     background_box_size: int
     background_filter_size: int
     background_exclude_percentile: float
-    background_min_usable: float
-    background_max_dropped_boxes: float
+    background_crowded_backfrac: float | None
     background_estimator: str
     dequantize_background_below: float
 
@@ -229,6 +228,9 @@ def resolve_coadd_plan(node, errors=builtins) -> CoaddPlan:
             f"Invalid imcoadd.coverage_policy: {coverage_policy!r} " "(expected 'union' or 'intersection')"
         )
 
+    if not node.source_mask:
+        raise errors.ValueError(f"Invalid imcoadd.source_mask: {node.source_mask!r} (expected true or 'iterative')")
+
     satellite_mask_enabled = bool(node.satellite_mask["enabled"])
     if satellite_mask_enabled and routine != "reproject-first":
         raise errors.ValueError("imcoadd.satellite_mask.enabled requires coadd_routine: reproject-first")
@@ -237,8 +239,6 @@ def resolve_coadd_plan(node, errors=builtins) -> CoaddPlan:
     background_box_size = int(background["box_size"])
     background_filter_size = int(background["filter_size"])
     background_exclude_percentile = float(background["exclude_percentile"])
-    background_min_usable = float(background["min_usable"])
-    background_max_dropped_boxes = float(background["max_dropped_boxes"])
     background_estimator = str(background["estimator"]).strip().lower()
     crowded_backfrac = background["crowded_backfrac"]
     dequantize_background_below = float(background["dequantize_background_below"])  # SKYVAL gate shared with Photometry's measure_sky  # fmt: skip
@@ -248,10 +248,6 @@ def resolve_coadd_plan(node, errors=builtins) -> CoaddPlan:
         raise errors.ValueError("imcoadd.background.filter_size must be a positive odd number of mesh nodes")
     if not 0 <= background_exclude_percentile <= 100:
         raise errors.ValueError("imcoadd.background.exclude_percentile must be between 0 and 100")
-    if not 0 <= background_min_usable <= 100:
-        raise errors.ValueError("imcoadd.background.min_usable must be between 0 and 100")
-    if not 0 <= background_max_dropped_boxes <= 100:
-        raise errors.ValueError("imcoadd.background.max_dropped_boxes must be between 0 and 100")
     if background_estimator not in ("mean", "mmm"):
         raise errors.ValueError(
             f"Invalid imcoadd.background.estimator: {background_estimator!r} (expected 'mean' or 'mmm')"
@@ -358,8 +354,7 @@ def resolve_coadd_plan(node, errors=builtins) -> CoaddPlan:
         background_box_size=background_box_size,
         background_filter_size=background_filter_size,
         background_exclude_percentile=background_exclude_percentile,
-        background_min_usable=background_min_usable,
-        background_max_dropped_boxes=background_max_dropped_boxes,
+        background_crowded_backfrac=crowded_backfrac,
         background_estimator=background_estimator,
         dequantize_background_below=dequantize_background_below,
     )
