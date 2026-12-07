@@ -140,9 +140,9 @@ imcoadd:
   background:  # photutils Background2D mesh; the source mask is per-pixel and no value here enters it
     box_size: 128
     filter_size: 3  # median filter over this many mesh nodes per axis
-    exclude_percentile: 50  # a box losing this % of its pixels is dropped and refilled from its 10 nearest nodes
+    exclude_percentile: 90  # a box losing this % of its pixels is dropped and refilled from its 10 nearest nodes
     estimator: 'mean'  # 'mean' (box mean after one 10 NMAD cut about its median) | 'mmm' (3 median - 2 mean after a 3-sigma clip)
-    crowded_backfrac: 0.2  # a single whose BACKFRAC (frame fraction left for the sky by the masks) is below this keeps 'mmm' under 'mean'
+    crowded_backfrac: 0.02  # a single whose BACKFRAC (frame fraction left for the sky by the masks) is below this keeps 'mmm' under 'mean'
     dequantize_background_below: 60  # [ADU] 'mmm' only: SKYVAL below which the mesh is fitted on the dequantized copy (ADC-lattice snapping of the box median, tripled by MMM; measured gone by ~50 ADU): Photometry's BACKVAL/BACKSIG and ImCoadd's detector-grid model both gate on it
   source_mask: True  # True or 'iterative'; only affects dynamic bkgsub
   dump_source_masks: false  # retain source masks beside config under source_masks/config_stem
@@ -197,10 +197,6 @@ coadd_photometry:
     color_term: false
     min_stars: 15
   satur_margin: 0.99  # factor multiplied to the propagated hardware upper limit
-  sex_vars:  # only non-empty keys are passed to SExtractor; empty inherits ref/srcExt/main.sex
-    BACK_TYPE: MANUAL
-    BACK_VALUE: 0
-    BACKPHOTO_TYPE: GLOBAL
   satellite_mask:  # singles only; skipped when NTRAILPX = 0 is already on the frame
     enabled: true
     threshold_scale: 1.0

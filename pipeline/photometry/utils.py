@@ -12,6 +12,7 @@ from astropy.stats import SigmaClip
 
 from ..const import EGAIN_2750, FILTERS, GAIA_REF_DIR, REF_DIR, ZP_MAX_AT
 from ..path.path import PathHandler
+from .const import D0_GAP, D0_SKYVAL, ESTIMATOR_MIN_BOXES
 
 if TYPE_CHECKING:
     from photutils.background import Background2D
@@ -400,6 +401,35 @@ def refer_to_sky_level(table: Table, apertures: dict, level: np.ndarray) -> None
             table[f"MAGERR_{aperture_key}"][rows] = np.where(positive, 2.5 / np.log(10) * fluxerr / flux, 99.0)
             table[f"SNR_{aperture_key}"][rows] = flux / fluxerr
         table[f"FLUX_{aperture_key}"][rows] = flux
+
+
+def noise_only_gap(skyval: float) -> float:
+    """D0 at SKYVAL: the noise-only mean - MMM gap, interpolated in log SKYVAL, clamped at the table's ends."""
+    return float(np.interp(np.log10(max(skyval, D0_SKYVAL[0])), np.log10(D0_SKYVAL), D0_GAP))
+
+
+def mean_mmm_gap(data, mmm_data, mask, box_size: int, exclude_percentile: float, clip_floor: float, logger=None):
+    """D: median of box mean - box MMM over full mesh boxes surviving exclude_percentile; their number."""
+    from ..imcoadd.utils import background_mesh
+
+    ny, nx = data.shape[0] // box_size, data.shape[1] // box_size
+    free = (~mask[: ny * box_size, : nx * box_size]).reshape(ny, box_size, nx, box_size).mean(axis=(1, 3))
+    survive = free > 1 - exclude_percentile / 100
+    if survive.sum() < ESTIMATOR_MIN_BOXES:
+        return float("nan"), int(survive.sum())
+    levels = [
+        np.asarray(
+            background_mesh(
+                frame, mask=mask, box_size=box_size, exclude_percentile=100, estimator=estimator,
+                clip_floor=clip_floor, logger=logger,
+            )._bkg_stats,
+            dtype=np.float64,
+        )[:ny, :nx]
+        for estimator, frame in (("mean", data), ("mmm", mmm_data))
+    ]  # fmt: skip
+    gap = levels[0] - levels[1]
+    kept = survive & np.isfinite(gap)
+    return float(np.median(gap[kept])), int(kept.sum())
 
 
 def mean_sky_subtracted(header) -> bool:

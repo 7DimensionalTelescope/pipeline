@@ -327,7 +327,7 @@ class BackgroundMixin:
 
     def _frame_estimator(self, header) -> str:
         """The frame's mesh estimator: its BACKEST, else the plan's."""
-        return {"MEAN": "mean", "MMM": "mmm"}.get(header.get("BACKEST"), self.plan.background_estimator)
+        return header.get("BACKEST", "MMM").lower()
 
     def _sky_model(self, mesh, btype: str, shape) -> tuple[np.ndarray, str]:
         """Frame-sized sky model of a mesh routine, and its plot note."""

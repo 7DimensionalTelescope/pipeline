@@ -123,7 +123,6 @@ if TYPE_CHECKING:
         filters_to_check: Any
         filter_check: dict
         satur_margin: float
-        sex_vars: dict
         satellite_mask: dict
 
     class CrossFilterNode(ConfigNode):

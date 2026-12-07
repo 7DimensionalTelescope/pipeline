@@ -53,11 +53,12 @@ from .const import (
     BACKPHOT_ANNULUS,
     BACKPHOT_PIPEMESH,
     BACKPHOT_UNCORR,
+    ESTIMATOR_MAX_R,
+    ESTIMATOR_MIN_BOXES,
     HOTPANTS_NRX,
     HOTPANTS_NRY,
     LOCAL_SKY_SEX_VARS,
     MATCH_RADIUS,
-    MESH_SKY_SEX_VARS,
     PHOTFRACTION,
     QUERY_RADIUS,
     REF_MAG_LOWER,
@@ -289,10 +290,7 @@ class Photometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 )
         if self._process_spec in (COADD_PHOTOMETRY_SPEC, WHITE_PHOTOMETRY_SPEC):
             phot_conf = getattr(self.config_node, self._process_spec.config_section)
-            mesh_sky = self._process_spec is COADD_PHOTOMETRY_SPEC and all(
-                phot_utils.mean_sky_subtracted(fits.getheader(image)) for image in self.input_images
-            )
-            phot_conf.sex_vars = {**phot_conf.sex_vars, **(MESH_SKY_SEX_VARS if mesh_sky else LOCAL_SKY_SEX_VARS)}
+            phot_conf.sex_vars = {**(getattr(phot_conf, "sex_vars", None) or {}), **LOCAL_SKY_SEX_VARS}
         try:
             if self.queue:
                 self._run_parallel(overwrite=overwrite)
@@ -574,6 +572,15 @@ class PhotometrySingle:
                 elif self._single_frame:
                     local_sky.no_annulus_sky(obs_src_table)
                 obs_src_table["BACKGROUND_MESH"] = level
+            elif self._coadd_annulus_sky(obs_src_table):
+                phot_utils.refer_to_sky_level(
+                    obs_src_table,
+                    self.phot_header.flux_calibration.nominal_apertures,
+                    np.asarray(obs_src_table["BACKGROUND_ANNULUS"], float),
+                )
+                self.phot_header.background.BACKPHOT = BACKPHOT_ANNULUS
+            else:
+                local_sky.no_annulus_sky(obs_src_table)
 
             if self._check_filter:
                 self.logger.info("Performing filter check")
@@ -973,9 +980,7 @@ class PhotometrySingle:
             pixscale=self.image_info.pixscale,
             satur_level=satur_level,
         )
-        self.phot_header.background.BACKPHOT = (
-            BACKPHOT_PIPEMESH if sex_options.get("-BACK_TYPE") == "MANUAL" else BACKPHOT_UNCORR
-        )
+        self.phot_header.background.BACKPHOT = BACKPHOT_UNCORR
 
         # If hot pixels are present, do not convolve the image
         # if not self.image_info.bpx_interp:
@@ -1097,22 +1102,11 @@ class PhotometrySingle:
         is_coadd = "IMG00000" in header
         excluded = sources
         if is_coadd:  # uncovered and NaN-filled pixels are the ones no input entered the estimator at
-            weight = self.path.imcoadd.coadd_weight_image
-            counts = self.path.imcoadd.factory.coadd_counts_image
-            have_coverage = False
-            if os.path.exists(counts):
-                with fits.open(counts, memmap=True) as hdul:
-                    if "NUSED" in hdul:
-                        no_data |= hdul["NUSED"].data == 0
-                        have_coverage = True
-            if not have_coverage and os.path.exists(weight):
-                weights = fits.getdata(weight, memmap=False)
-                no_data |= ~(np.isfinite(weights) & (weights > 0))
-                del weights
-                have_coverage = True
-            if not have_coverage and (header.get("NNANFILL", 0) or header.get("NNANEDGE", 0)):
+            uncovered = self._coadd_uncovered(header)
+            if uncovered is None:
                 self.logger.warning("No coverage product to locate filled coadd pixels; no off-source sky measured")
                 return
+            no_data |= uncovered
         bad = np.zeros(data.shape, dtype=bool)
         if not is_coadd:  # a coadd has no detector bad-pixel mask
             try:
@@ -1127,18 +1121,18 @@ class PhotometrySingle:
         estimator = str(mesh["estimator"]).strip().lower()
         if estimator not in ("mean", "mmm"):
             raise ValueError(f"Invalid imcoadd.background.estimator: {estimator!r} (expected 'mean' or 'mmm')")
-        backfrac, crowded = float((~excluded & ~no_data).mean()), mesh["crowded_backfrac"]
+        backfrac = float((~excluded & ~no_data).mean())
+        clip_floor = rts_clip_floor(header, self.logger)
         if self._difference_photometry:
             no_data |= data == 0  # ImSubtract's mask_unsubtracted zeroes what the science or the reference lacks
-            backfrac = float((~excluded)[~no_data].mean())
-            if estimator != "mean" or (crowded is not None and backfrac < crowded):
-                self.logger.info(f"No mean mesh: estimator {estimator!r}, unmasked valid fraction {backfrac:.4f}")
+            if header.get("BACKEST") != "MEAN":
+                self.logger.info(f"No mean mesh: BACKEST {header.get('BACKEST')}")
                 return
+            estimator = "mean"
         elif is_coadd and header.get("BACKEST") in ("MEAN", "MMM"):
             estimator = header["BACKEST"].lower()
-        elif not is_coadd and estimator == "mean" and crowded is not None and round(backfrac, 4) < crowded:
-            self.logger.info(f"Crowded field: BACKFRAC {backfrac:.4f} < crowded_backfrac {crowded}; 'mmm' mesh")
-            estimator = "mmm"
+        elif not is_coadd and estimator == "mean":
+            estimator = self._single_estimator(data, excluded | no_data, basic.SKYVAL, mesh, clip_floor)
         dequantized = (
             estimator == "mmm"
             and not is_coadd
@@ -1146,7 +1140,6 @@ class PhotometrySingle:
             and basic.SKYVAL < float(mesh["dequantize_background_below"])
         )
         ksq = float(np.sum(DEQUANT_KERNEL**2)) if dequantized else 1.0
-        clip_floor = rts_clip_floor(header, self.logger)
         nry, nrx = (HOTPANTS_NRY, HOTPANTS_NRX) if self._difference_photometry else (1, 1)
         meshes = []
         try:
@@ -1231,6 +1224,66 @@ class PhotometrySingle:
             aperture_radius = phot_header.flux_calibration.nominal_apertures["APER_5"][0] / 2
             local_sky.annulus_sky(catalog, ellipses, data, bad, basic.SKYSIG, clip_floor, aperture_radius, self.logger)
         return meshes if estimator == "mean" else None
+
+    def _single_estimator(self, data, mask, skyval, mesh, clip_floor) -> str:
+        """A single's mesh estimator under 'mean': 'mean' when R = D / D0 < ESTIMATOR_MAX_R, else 'mmm'."""
+        from ..imcoadd.utils import dequantize
+
+        if skyval is None or skyval <= 0:
+            self.logger.info(f"Estimator MMM: SKYVAL {skyval} is not positive")
+            return "mmm"
+        mmm_data = dequantize(data) if skyval < float(mesh["dequantize_background_below"]) else data
+        gap, nbox = phot_utils.mean_mmm_gap(
+            data, mmm_data, mask, mesh["box_size"], mesh["exclude_percentile"], clip_floor, self.logger
+        )
+        if nbox < ESTIMATOR_MIN_BOXES:
+            self.logger.info(f"Estimator MMM: {nbox} mesh boxes survive, fewer than {ESTIMATOR_MIN_BOXES}")
+            return "mmm"
+        d0 = phot_utils.noise_only_gap(skyval)
+        estimator = "mean" if gap / d0 < ESTIMATOR_MAX_R else "mmm"
+        self.logger.info(
+            f"Estimator {estimator.upper()}: D {gap:.3f}, D0 {d0:.3f}, R {gap / d0:.3f} on {nbox} mesh boxes"
+        )
+        return estimator
+
+    def _coadd_uncovered(self, header) -> np.ndarray | None:
+        """Uncovered coadd pixels: NUSED == 0, else weight not positive; None when filled pixels cannot be located."""
+        counts = self.path.imcoadd.factory.coadd_counts_image
+        if os.path.exists(counts):
+            with fits.open(counts, memmap=True) as hdul:
+                if "NUSED" in hdul:
+                    return hdul["NUSED"].data == 0
+        weight = self.path.imcoadd.coadd_weight_image
+        if os.path.exists(weight):
+            weights = fits.getdata(weight, memmap=False)
+            return ~(np.isfinite(weights) & (weights > 0))
+        if header.get("NNANFILL", 0) or header.get("NNANEDGE", 0):
+            return None
+        return np.zeros((header["NAXIS2"], header["NAXIS1"]), dtype=bool)
+
+    def _coadd_annulus_sky(self, catalog: Table) -> bool:
+        """Annulus level per source of a MEAN / DYNAMIC coadd, uncovered pixels NaN; False when not measured."""
+        from ..imcoadd.utils import rts_clip_floor, source_ellipses_on_frame
+
+        header = fits.getheader(self.input_image)
+        if not phot_utils.mean_sky_subtracted(header):
+            return False
+        uncovered = self._coadd_uncovered(header)
+        if uncovered is None:
+            self.logger.warning("No coverage product to locate filled coadd pixels; catalog not referred")
+            return False
+        phot_utils.rename_flux_radius_columns(catalog)
+        ellipses = source_ellipses_on_frame(catalog, header, header, logger=self.logger)
+        if ellipses is None:
+            return False
+        data = np.ascontiguousarray(fits.getdata(self.input_image, memmap=False), dtype=np.float32)
+        data[uncovered] = np.nan
+        aperture_radius = self.phot_header.flux_calibration.nominal_apertures["APER_5"][0] / 2
+        local_sky.annulus_sky(
+            catalog, ellipses, data, np.zeros(data.shape, dtype=bool), self.phot_header.basic_sextractor.SKYSIG,
+            rts_clip_floor(header, self.logger), aperture_radius, self.logger,
+        )  # fmt: skip
+        return True
 
     @staticmethod
     def _noise_reference(header, fitted, is_coadd: bool) -> dict | None:
