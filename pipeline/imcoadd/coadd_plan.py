@@ -68,6 +68,7 @@ class CoaddPlan:
     joint_wcs_catalog: str
     convolve: bool | str | None
     source_mask: bool | str
+    manual_source_mask: tuple[tuple[float, float, float, float, float], ...]
     interp_type: str
     match_swarp_size: bool
     dump_unreprojected_interp: bool
@@ -230,6 +231,20 @@ def resolve_coadd_plan(node, errors=builtins) -> CoaddPlan:
 
     if not node.source_mask:
         raise errors.ValueError(f"Invalid imcoadd.source_mask: {node.source_mask!r} (expected true or 'iterative')")
+    manual_source_mask = []
+    for region in get_key(node, "manual_source_mask") or []:
+        keys = set(region) if isinstance(region, dict) else set()
+        if not {"ra", "dec", "radius"} <= keys <= {"ra", "dec", "radius", "ellipticity", "pa"}:
+            raise errors.ValueError(
+                f"Invalid imcoadd.manual_source_mask region: {region!r} (expected ra, dec, radius[, ellipticity, pa])"
+            )
+        ra, dec, radius = float(region["ra"]), float(region["dec"]), float(region["radius"])
+        ellipticity, pa = float(region.get("ellipticity") or 0.0), float(region.get("pa") or 0.0)
+        if not (-90 <= dec <= 90 and radius > 0 and 0 <= ellipticity < 1):
+            raise errors.ValueError(
+                f"Invalid imcoadd.manual_source_mask region: {region!r} (|dec| <= 90, radius > 0, 0 <= ellipticity < 1)"
+            )
+        manual_source_mask.append((ra, dec, radius, ellipticity, pa))
 
     satellite_mask_enabled = bool(node.satellite_mask["enabled"])
     if satellite_mask_enabled and routine != "reproject-first":
@@ -343,6 +358,7 @@ def resolve_coadd_plan(node, errors=builtins) -> CoaddPlan:
         joint_wcs_catalog=joint_wcs_catalog,
         convolve=node.convolve,
         source_mask=node.source_mask,
+        manual_source_mask=tuple(manual_source_mask),
         interp_type=str(node.interp_type),
         match_swarp_size=bool(node.match_swarp_size),
         dump_unreprojected_interp=bool(node.dump_unreprojected_interp),

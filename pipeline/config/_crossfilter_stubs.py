@@ -76,6 +76,7 @@ if TYPE_CHECKING:
         bkgsub_type: str
         background: dict
         source_mask: bool
+        manual_source_mask: Any
         dump_source_masks: bool
         output_weight_map: bool
         output_single_weight_maps: bool

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import time
 from collections import Counter
@@ -426,7 +427,7 @@ class BackgroundMixin:
 
         The catalog beside the single is the only source of detections: there is no second SExtractor
         pass, so a frame whose catalog is missing or unusable gets no mask and the caller decides."""
-        from .utils import build_source_mask, source_ellipses_on_frame, write_mask_plio
+        from .utils import build_source_mask, sky_region_mask, source_ellipses_on_frame, write_mask_plio
 
         ellipses = None
         if photometry_catalog and os.path.exists(photometry_catalog):
@@ -454,6 +455,8 @@ class BackgroundMixin:
             min_radius=min_radius,
             logger=self.logger,
         )
+        if self.plan.manual_source_mask:
+            sources |= sky_region_mask(self.plan.manual_source_mask, header, sources.shape)
 
         valid = ~sources if fov_valid is None else (fov_valid & ~sources)
         saved = []
@@ -674,18 +677,21 @@ class BackgroundMixin:
         if not plan.background_before_reprojection:
             return None
         routine = self._prereprojection_types.get(get_basename(single))
-        return (
+        fingerprint = (
             f"{routine}/{plan.background_box_size}/{plan.background_filter_size}/{plan.background_exclude_percentile:g}/"
             f"{plan.background_crowded_backfrac}/{plan.dequantize_background_below:g}"
             f"/{self._frame_estimator(self.input_headers[get_basename(single)])}"
         )
+        if plan.manual_source_mask:
+            fingerprint += f"/regions:{hashlib.sha1(repr(plan.manual_source_mask).encode()).hexdigest()[:8]}"
+        return fingerprint
 
     def fit_background_before_reprojection(self, single, header, data, hole=None, sources=None, catalog=None):
         """The frame's detector-grid sky model, fitted with the bad pixels held at the sky level — 'mmm' on a dequantized copy below
         imcoadd.background.dequantize_background_below ADU of SKYVAL, the gate Photometry's measure_sky shares — and its
         cards on the header; returns (model, mask): an array, a constant, or None for no subtraction, and the exclusion the
         residual cards are measured through (None without a source mask)."""
-        from .utils import background_mesh, mesh_peak, mesh_peak_cards, dequantize, rts_clip_floor
+        from .utils import background_mesh, mesh_peak, mesh_peak_cards, dequantize, rts_clip_floor, sky_region_mask
         from .weight import source_mask_on_frame
 
         plan = self.plan
@@ -702,6 +708,8 @@ class BackgroundMixin:
             if sources is None:
                 btype = self._fall_back_to_constant(name, single, btype, skyval, "no source mask")
             else:
+                if plan.manual_source_mask:
+                    sources = sources | sky_region_mask(plan.manual_source_mask, header, data.shape)
                 exclude = sources if hole is None else (sources | hole)
                 btype = self._crowding_fallback(name, single, exclude, None, btype, skyval)
         model, note = None, ""
