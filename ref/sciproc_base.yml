@@ -94,6 +94,7 @@ single_photometry:
   input_images:
   runtime_version:
   use_weight_map: False  # attach <image>_weight.fits as MAP_WEIGHT; off = historical weightless photometry
+  backphoto: 'global'  # catalog sky level of a mean-mesh frame: 'global' (the mean mesh) | 'local' (a per-source annulus mean)
   ref_cat:  # for RIS tiles
   flagcut: 0
   check: False
@@ -185,6 +186,7 @@ coadd_photometry:
   input_images:
   runtime_version:
   use_weight_map: False  # attach <image>_weight.fits as MAP_WEIGHT; off = historical weightless photometry
+  backphoto: 'global'  # catalog sky level of a mean-mesh frame: 'global' (the mean mesh) | 'local' (a per-source annulus mean)
   ref_cat:  # for RIS tiles
   flagcut: 0
   check: False

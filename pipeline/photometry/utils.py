@@ -437,6 +437,14 @@ def mean_sky_subtracted(header) -> bool:
     return header.get("BACKEST") == "MEAN" and header.get("BACKTYPE") == "DYNAMIC"
 
 
+def local_backphoto(phot_conf) -> bool:
+    """Catalog sky level of a mean-mesh frame: backphoto 'local' (per-source annulus), not 'global' (mean mesh)."""
+    backphoto = str(phot_conf.backphoto).strip().lower()
+    if backphoto not in ("global", "local"):
+        raise ValueError(f"Invalid backphoto: {backphoto!r} (expected 'global' or 'local')")
+    return backphoto == "local"
+
+
 def get_aperture_suffix(aperture_key: str) -> str:
     """
     Such that

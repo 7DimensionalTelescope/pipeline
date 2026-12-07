@@ -59,6 +59,7 @@ from .const import (
     HOTPANTS_NRY,
     LOCAL_SKY_SEX_VARS,
     MATCH_RADIUS,
+    MESH_SKY_SEX_VARS,
     PHOTFRACTION,
     QUERY_RADIUS,
     REF_MAG_LOWER,
@@ -290,7 +291,15 @@ class Photometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 )
         if self._process_spec in (COADD_PHOTOMETRY_SPEC, WHITE_PHOTOMETRY_SPEC):
             phot_conf = getattr(self.config_node, self._process_spec.config_section)
-            phot_conf.sex_vars = {**(getattr(phot_conf, "sex_vars", None) or {}), **LOCAL_SKY_SEX_VARS}
+            mesh_sky = (
+                self._process_spec is COADD_PHOTOMETRY_SPEC
+                and not phot_utils.local_backphoto(phot_conf)
+                and all(phot_utils.mean_sky_subtracted(fits.getheader(image)) for image in self.input_images)
+            )
+            phot_conf.sex_vars = {
+                **(getattr(phot_conf, "sex_vars", None) or {}),
+                **(MESH_SKY_SEX_VARS if mesh_sky else LOCAL_SKY_SEX_VARS),
+            }
         try:
             if self.queue:
                 self._run_parallel(overwrite=overwrite)
@@ -561,25 +570,26 @@ class PhotometrySingle:
             if self._single_frame or self._difference_photometry:
                 phot_utils.rename_flux_radius_columns(obs_src_table)
                 mesh = self.measure_sky(overwrite=overwrite, catalog=obs_src_table)
+                annulus = self._single_frame and phot_utils.local_backphoto(self.phot_conf)
                 level = np.full(len(obs_src_table), np.nan)
                 if mesh is not None:
                     level = phot_utils.mesh_at_sources(obs_src_table, mesh)
-                    referred = np.asarray(obs_src_table["BACKGROUND_ANNULUS"], float) if self._single_frame else level
+                    referred = np.asarray(obs_src_table["BACKGROUND_ANNULUS"], float) if annulus else level
                     phot_utils.refer_to_sky_level(
                         obs_src_table, self.phot_header.flux_calibration.nominal_apertures, referred
                     )
-                    self.phot_header.background.BACKPHOT = BACKPHOT_ANNULUS if self._single_frame else BACKPHOT_PIPEMESH
-                elif self._single_frame:
+                    self.phot_header.background.BACKPHOT = BACKPHOT_ANNULUS if annulus else BACKPHOT_PIPEMESH
+                elif annulus:
                     local_sky.no_annulus_sky(obs_src_table)
                 obs_src_table["BACKGROUND_MESH"] = level
-            elif self._coadd_annulus_sky(obs_src_table):
+            elif phot_utils.local_backphoto(self.phot_conf) and self._coadd_annulus_sky(obs_src_table):
                 phot_utils.refer_to_sky_level(
                     obs_src_table,
                     self.phot_header.flux_calibration.nominal_apertures,
                     np.asarray(obs_src_table["BACKGROUND_ANNULUS"], float),
                 )
                 self.phot_header.background.BACKPHOT = BACKPHOT_ANNULUS
-            else:
+            elif phot_utils.local_backphoto(self.phot_conf):
                 local_sky.no_annulus_sky(obs_src_table)
 
             if self._check_filter:
@@ -980,7 +990,9 @@ class PhotometrySingle:
             pixscale=self.image_info.pixscale,
             satur_level=satur_level,
         )
-        self.phot_header.background.BACKPHOT = BACKPHOT_UNCORR
+        self.phot_header.background.BACKPHOT = (
+            BACKPHOT_PIPEMESH if sex_options.get("-BACK_TYPE") == "MANUAL" else BACKPHOT_UNCORR
+        )
 
         # If hot pixels are present, do not convolve the image
         # if not self.image_info.bpx_interp:
@@ -1220,7 +1232,7 @@ class PhotometrySingle:
             f"(SExtractor SKYVAL {basic.SKYVAL}, "
             f"SKYSIG {basic.SKYSIG}) in {time_diff_in_seconds(start_time)} seconds"
         )
-        if self._single_frame and estimator == "mean":
+        if self._single_frame and estimator == "mean" and phot_utils.local_backphoto(self.phot_conf):
             aperture_radius = phot_header.flux_calibration.nominal_apertures["APER_5"][0] / 2
             local_sky.annulus_sky(catalog, ellipses, data, bad, basic.SKYSIG, clip_floor, aperture_radius, self.logger)
         return meshes if estimator == "mean" else None
@@ -2363,7 +2375,10 @@ class Background(HeaderBlock):
 
         misc_dict = {
             "BACKSIG": (float(f"{self.BACKSIG:.6g}") if self.BACKSIG is not None else None, "SKY SIGMA OFF SOURCE"),
-            "BACKVAL": (round(self.BACKVAL, 6) if self.BACKVAL is not None else None, "Sky level, sources masked; estimator: BACKEST"),
+            "BACKVAL": (
+                round(self.BACKVAL, 6) if self.BACKVAL is not None else None,
+                "Sky level, sources masked; estimator: BACKEST",
+            ),
             "BACKEST": (self.BACKEST, "10-NMAD-clipped mean (default) or MMM (crowded)"),
             "BACKPHOT": (self.BACKPHOT, "Mean correction of the catalog sky level"),
             "DEQUANT": (self.DEQUANT, "Sky mesh fitted on the dequantized copy"),

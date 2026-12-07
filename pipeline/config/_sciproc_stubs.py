@@ -64,6 +64,7 @@ if TYPE_CHECKING:
         input_images: Any
         runtime_version: Any
         use_weight_map: bool
+        backphoto: str
         ref_cat: Any
         flagcut: int
         check: bool
@@ -131,6 +132,7 @@ if TYPE_CHECKING:
         input_images: Any
         runtime_version: Any
         use_weight_map: bool
+        backphoto: str
         ref_cat: Any
         flagcut: int
         check: bool
