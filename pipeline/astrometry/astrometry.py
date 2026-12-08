@@ -101,6 +101,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
         self.start_time = time.time()
 
         self.qa_ids = []
+        self._solvefield_offset = None
         DatabaseHandler.__init__(
             self,
             use_database=self.config_node.settings.is_pipeline,
@@ -372,17 +373,22 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                         continue
 
                     # run initial solve: scamp or solve-field
-                    scamp_success = self._scamp_suite(
-                        i,
-                        image_info,
-                        overwrite=overwrite,
-                        use_threading_for_eval=use_threading_for_eval,
-                        max_scamp_iter=max_scamp_iter,
-                        joint_scamp=joint_scamp,
-                        avoid_solvefield=avoid_solvefield,
-                        evaluate_prep_sol=evaluate_prep_sol,
-                        debug_plot=debug_plot,
-                    )
+                    try:
+                        scamp_success = self._scamp_suite(
+                            i,
+                            image_info,
+                            overwrite=overwrite,
+                            use_threading_for_eval=use_threading_for_eval,
+                            max_scamp_iter=max_scamp_iter,
+                            joint_scamp=joint_scamp,
+                            avoid_solvefield=avoid_solvefield,
+                            evaluate_prep_sol=evaluate_prep_sol,
+                            debug_plot=debug_plot,
+                        )
+                    except AstrometryError.SolutionEvaluationFailedError:
+                        if avoid_solvefield:
+                            raise
+                        scamp_success = False
 
                     if not scamp_success or (image_info.bad and not avoid_solvefield):
                         self._solve_field_suite(
@@ -397,8 +403,10 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                         )
 
                     self._finalize_astrometry_sanity(image_info)
-                except AstrometryError.ImageQualitySuspectedError as e:
-                    image_info.logger.warning(str(e), AstrometryError.ImageQualitySuspected)
+                except (AstrometryError.ImageQualitySuspectedError, AstrometryError.SolutionEvaluationFailedError) as e:
+                    if avoid_solvefield and isinstance(e, AstrometryError.SolutionEvaluationFailedError):
+                        raise
+                    image_info.logger.warning(str(e), AstrometryError.exception(e))
                     image_info.SANITY = False
                     self._write_astrometry_sanity_rejection_to_header(image_info.image_path, fits.Header(image_info.cards))
 
@@ -534,10 +542,41 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
 
         # last resort for this image alone: failures are reported by the callees and leave no valid solved head,
         # so _finalize_astrometry_sanity marks the image SANITY F instead of the run aborting here.
-        if not self.run_solve_field(
-            input_catalogs=image_info.prep_cat, solvefield_args=solvefield_args, raise_error=False
-        ):
+        if os.path.exists(image_info.solved_head):
+            os.remove(image_info.solved_head)  # the failed or bad SCAMP head must not stand in for a solution
+        searches = [[], ["--radius", "180"]]
+        if self._solvefield_offset:
+            dra, ddec = self._solvefield_offset
+            searches.insert(
+                0, ["--ra", f"{(image_info.racent + dra) % 360:.4f}", "--dec", f"{image_info.decent + ddec:.4f}"]
+            )
+        for search in searches:
+            if self.run_solve_field(
+                input_catalogs=image_info.prep_cat,
+                solvefield_args=[*solvefield_args, "--overwrite", *search],
+                raise_error=False,
+            ):
+                break
+        else:
             return
+
+        if search:  # solved away from the header position: the reference catalog is cut around the solved center
+            try:
+                ra, dec = (fits.getval(image_info.sip_wcs, key) for key in ("CRVAL1", "CRVAL2"))
+                self._solvefield_offset = (ra - image_info.racent, dec - image_info.decent)
+                refcat = collapse(image_info.path.astrometry.factory.epoch_astrefcat, raise_error=True)
+                if os.path.exists(refcat):
+                    os.remove(refcat)
+                get_refcat_gaia(refcat, ra, dec, image_info.naxis1, image_info.naxis2, image_info.pixscale)
+                image_info.astref_table = propagate_refcat(Table.read(refcat, hdu=2), image_info.epoch)
+                write_ldac(fitsrec_to_header(fits.getdata(refcat, ext=1)), image_info.astref_table, refcat)
+                image_info.epoch_astrefcat = refcat
+            except Exception as e:
+                image_info.logger.warning(
+                    f"Cannot cut the refcat around the solved center of {image_info.prep_cat}: {e}",
+                    AstrometryError.AstrometryReferenceGenerationError,
+                )
+                return
 
         if evaluate_prep_sol:
             self.evaluate_solution(
@@ -579,7 +618,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
         """
 
         # initial solve with prep scamp
-        self.run_scamp(
+        prep_scamp_success = self.run_scamp(
             image_info,
             scamp_preset="prep",
             joint=joint_scamp,
@@ -589,6 +628,8 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
         self.update_progress(
             SCIPROCESS_REGISTRY.milestone_progress("astrometry", "scamp_prep"), "astrometry-scamp-prep"
         )
+        if not prep_scamp_success and not avoid_solvefield:
+            return False
 
         if evaluate_prep_sol:
             self.evaluate_solution(

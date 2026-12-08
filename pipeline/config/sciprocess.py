@@ -297,7 +297,6 @@ class SciProcConfiguration(BaseConfig):
             try:
                 obsmode = raw_header_sample["OBSMODE"]
             except KeyError:
-                self.logger.warning("OBSMODE keyword not found in the header. Defaulting to 'spec'.")
                 obsmode = "spec"
             # self.config.obs.obsmode = obsmode
             self.node.settings.coadd = False if obsmode.lower() == "deep" else True
