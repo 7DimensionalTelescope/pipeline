@@ -146,6 +146,7 @@ imcoadd:
     crowded_backfrac: 0.02  # a single whose BACKFRAC (frame fraction left for the sky by the masks) is below this keeps 'mmm' under 'mean'
     dequantize_background_below: 60  # [ADU] 'mmm' only: SKYVAL below which the mesh is fitted on the dequantized copy (ADC-lattice snapping of the box median, tripled by MMM; measured gone by ~50 ADU): Photometry's BACKVAL/BACKSIG and ImCoadd's detector-grid model both gate on it
   source_mask: True  # True or 'iterative'; only affects dynamic bkgsub
+  manual_source_mask:  # regions added to the source mask of the mesh fits, e.g. [{ra: 97.395, dec: -31.282, radius: 300, ellipticity: 0.3, pa: 45}]: ra, dec [deg], radius = semi-major axis [arcsec], ellipticity 1 - b/a (default 0), pa [deg] east of north (default 0)
   dump_source_masks: false  # retain source masks beside config under source_masks/config_stem
   output_weight_map: true  # write the coadd weight product
   output_single_weight_maps: true  # write <single>_weight.fits, each single's smooth weight before reprojection (lossy GZIP_2, ~1.3 %)

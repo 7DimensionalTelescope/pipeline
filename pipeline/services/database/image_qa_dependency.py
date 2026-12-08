@@ -86,6 +86,7 @@ from ...const import (
     CALIB_TYPES,
     COADD_DEPENDENCY_ROLE,
     IMAGE_DEPENDENCY_ROLES,
+    IMAGE_TYPE_COADD,
     IMAGE_TYPE_DIFF,
     IMAGE_TYPE_SINGLE,
     NAME_TYPE_CALIBRATED,
@@ -117,6 +118,10 @@ WITH RECURSIVE impact(id, depth) AS (
 )
 """
 
+# find_stale_products, orphaned: a nightly coadd or difference image whose slot (type, object, filter, night) holds
+# one registered later, an image's registration being the last sync of its edges, else its row's creation. With a
+# scope, {siblings} narrows the census to the objects of pool, handed over as an array so that the scan stays
+# parallel. The edges from an orphaned image count as stale.
 # find_stale_products: {scope} narrows the products; with a scope, {edges} and {in_pool} confine the stale edges and
 # the walk down from them to the products and what lies above them (pool), and without one {edges} is the whole
 # table. A walk row names its re-made source from the single's side: each master edge passed prepends its role, and a
@@ -130,6 +135,16 @@ WITH RECURSIVE remade AS MATERIALIZED (
      WHERE ps.config_type = %(preprocess)s AND q.image_type = %(single)s{scope}
        AND (q.skyval IS NOT NULL OR q.unmatch IS NOT NULL OR q.rej_proc <> %(preprocess)s)
        AND NOT EXISTS (SELECT 1 FROM image_qa_dependency d WHERE d.source_image_id = q.id AND d.source_imageid = q.imageid)
+), orphaned AS MATERIALIZED (
+    SELECT id FROM (
+        SELECT c.id, row_number() OVER (PARTITION BY c.image_type, c.object, c.filter, c.nightdate
+                                        ORDER BY coalesce(e.at, c.created_at) DESC, c.id DESC) AS rank
+          FROM (SELECT q.id, q.image_type, q.object, q.filter, q.nightdate, q.created_at,
+                       count(*) OVER (PARTITION BY q.image_type, q.object, q.filter, q.nightdate) AS n
+                  FROM image_qa q{siblings} WHERE q.image_type = ANY(%(renamed)s) AND q.nightdate IS NOT NULL) c
+         CROSS JOIN LATERAL (SELECT max(created_at) AS at FROM image_qa_dependency WHERE derived_image_id = c.id) e
+         WHERE c.n > 1) r
+     WHERE rank > 1
 ), product AS MATERIALIZED (
     SELECT q.id FROM image_qa q WHERE q.image_group = %(science)s{scope}
 ), above(id, depth) AS (
@@ -149,6 +164,7 @@ WITH RECURSIVE remade AS MATERIALIZED (
            CASE WHEN d.dependency_role = %(reference)s THEN d.dependency_role ELSE s.image_type END AS name
       FROM {edges}
      WHERE d.source_imageid IS NOT NULL AND d.source_imageid <> s.imageid
+        OR d.source_image_id IN (SELECT id FROM orphaned)
 ), walk(source, id, name, depth) AS (
     SELECT source, id, name, 1 FROM stale WHERE %(max_depth)s >= 1
   UNION ALL
@@ -170,9 +186,11 @@ WITH RECURSIVE remade AS MATERIALIZED (
 SELECT q.image_name, q.image_type, q.object, q.filter, q.unit, q.nightdate, r.reason, r.sources, r.depth,
        r.n_sources, ps.name, ps.config_type,
        CASE WHEN ps.config_type IN (%(science_type)s, %(crossfilter)s) THEN ps.name ELSE sc.name END
-  FROM (SELECT coalesce(f.id, m.id) AS id, CASE WHEN m.id IS NULL THEN 'source-remade' ELSE 'remade' END AS reason,
+  FROM (SELECT coalesce(f.id, m.id, x.id) AS id,
+               CASE WHEN m.id IS NOT NULL THEN 'remade' WHEN x.id IS NOT NULL THEN 'orphaned' ELSE 'source-remade' END
+               AS reason,
                coalesce(f.sources, '') AS sources, coalesce(f.depth, 0) AS depth, coalesce(f.n_sources, 0) AS n_sources
-          FROM found f FULL JOIN remade m ON m.id = f.id) r
+          FROM found f FULL JOIN remade m ON m.id = f.id FULL JOIN orphaned x ON x.id = f.id) r
  CROSS JOIN LATERAL (
        SELECT image_name, image_type, object, filter, unit, nightdate, image_group, process_status_id
          FROM image_qa WHERE id = r.id OFFSET 0) q
@@ -541,7 +559,7 @@ def find_stale_products(
     filters: Optional[List[str]] = None,
     max_depth: int = 10,
 ) -> pd.DataFrame:
-    """Stale science products in a scope: remade, source-remade, with the re-made sources; read-only, database alone."""
+    """Stale science products: remade, orphaned, source-remade, with re-made sources; read-only, database alone."""
     from ...const import CONFIG_TYPE_CROSSFILTER, CONFIG_TYPE_PREPROCESS, CONFIG_TYPE_SCIENCE, IMAGE_GROUP_SCIENCE
 
     params = {
@@ -552,6 +570,7 @@ def find_stale_products(
         "crossfilter": CONFIG_TYPE_CROSSFILTER,
         "reference": REFERENCE_DEPENDENCY_ROLE,
         "calib": list(CALIB_TYPES),
+        "renamed": [IMAGE_TYPE_COADD, IMAGE_TYPE_DIFF],
         "max_depth": max_depth,
     }
     scope = ""
@@ -563,6 +582,12 @@ def find_stale_products(
         if value is not None:
             scope += f" AND q.nightdate {op} %({key})s"
             params[key] = value
+    siblings = (
+        " JOIN unnest(ARRAY(SELECT DISTINCT s.object FROM pool p"
+        " CROSS JOIN LATERAL (SELECT object FROM image_qa WHERE id = p.id OFFSET 0) s)) o(object) ON o.object = q.object"
+        if scope
+        else ""
+    )
     edges, in_pool = "image_qa_dependency d JOIN image_qa s ON s.id = d.source_image_id", ""
     if scope:
         edges = (
@@ -575,7 +600,8 @@ def find_stale_products(
         conn.read_only = True
         conn.execute("SET statement_timeout = '120s'")
         conn.execute("SET jit = off")  # the walk's estimated cost is astronomical, and compiling for it takes seconds
-        rows = conn.execute(_STALE_PRODUCTS_SQL.format(scope=scope, edges=edges, in_pool=in_pool), params).fetchall()
+        sql = _STALE_PRODUCTS_SQL.format(scope=scope, edges=edges, in_pool=in_pool, siblings=siblings)
+        rows = conn.execute(sql, params).fetchall()
 
     return pd.DataFrame(
         rows,

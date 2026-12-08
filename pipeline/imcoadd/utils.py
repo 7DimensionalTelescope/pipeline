@@ -304,6 +304,26 @@ def build_source_mask(
     return mask
 
 
+def sky_region_mask(regions, header, shape: tuple[int, int], n_vertices: int = 360) -> np.ndarray:
+    """Sky ellipses (ra, dec deg; semi-major arcsec; ellipticity; PA deg east of north) on the frame's WCS."""
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    from skimage.draw import polygon
+
+    wcs = WCS(header)
+    mask = np.zeros(shape, dtype=bool)
+    t = np.linspace(0.0, 2 * np.pi, n_vertices, endpoint=False)
+    for ra, dec, radius, ellipticity, pa in regions:
+        along, across = radius * np.cos(t), radius * (1.0 - ellipticity) * np.sin(t)
+        edge = SkyCoord(ra, dec, unit="deg").directional_offset_by(
+            (pa + np.degrees(np.arctan2(across, along))) * u.deg, np.hypot(along, across) * u.arcsec
+        )
+        x, y = wcs.all_world2pix(edge.ra.deg, edge.dec.deg, 0)
+        rows, cols = polygon(y, x, shape)
+        mask[rows, cols] = True
+    return mask
+
+
 # B_IMAGE is derivable; the rest must be in the catalog
 _ELLIPSE_KEYS = ["ALPHA_J2000", "DELTA_J2000", "A_IMAGE", "THETA_IMAGE", "KRON_RADIUS", "CLASS_STAR", "FLUX_AUTO"]
 # the mask law's own columns: carried through when present, never required
