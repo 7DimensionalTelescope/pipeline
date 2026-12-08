@@ -53,6 +53,7 @@ QUALITY_METRICS = (
     ("ellipticity", ("ELLIP", "ELLIPMN", "ELLIPTICITY"), "lower"),
     ("depth", ("UL5_5", "UL5_4", "UL5_3", "UL5_2", "UL5_1", "UL5_0"), "higher"),
     ("ppflag", ("PPFLAG",), "lower"),
+    ("pntgdev", ("PNTGDEV",), "lower"),
 )
 
 # same shape, but the keys are image_qa column names
@@ -61,6 +62,7 @@ IMAGE_QA_METRICS = (
     ("ellipticity", ("ellipmn",), "lower"),
     ("depth", ("ul5_5",), "higher"),
     ("ppflag", ("ppflag",), "lower"),
+    ("pntgdev", ("pntgdev",), "lower"),
 )
 
 # Metrics that cut but get no scatter panel: a preprocessing bitmask is a category, not a
@@ -94,6 +96,12 @@ PPFLAG_BITS = (
 )
 
 CATEGORICAL_DEFAULT_CUTS = {"ppflag": 451.0}  # "1000011"
+
+# Threshold cuts pinned by default: no panel, and the legend names one only when it rejects a frame.
+THRESHOLD_DEFAULT_CUTS = {"pntgdev": 30.0}  # arcmin, 0.5 deg
+
+# Default cuts at a fixed distance from the median toward the bad side, in place of nsigma robust sigmas.
+OFFSET_DEFAULT_CUTS = {"depth": 1.0}  # mag
 
 PPFLAG_UNDESTRIPED = PPFLAG_UNDESTRIPED_MASTER | PPFLAG_UNDESTRIPED_SCI
 
@@ -340,7 +348,7 @@ def suggest_cuts(table: Table, nsigma: float = -1.0, fixed: dict[str, float] | N
     ``fixed`` pins a metric to a given threshold instead; `CATEGORICAL_DEFAULT_CUTS`
     supplies one for the bitmask metrics, whose distribution has no useful median.
     """
-    pinned = {**CATEGORICAL_DEFAULT_CUTS, **(fixed or {})}
+    pinned = {**CATEGORICAL_DEFAULT_CUTS, **THRESHOLD_DEFAULT_CUTS, **(fixed or {})}
     cuts = {}
     for metric, direction in directions_of(table).items():
         if metric in pinned:
@@ -351,7 +359,8 @@ def suggest_cuts(table: Table, nsigma: float = -1.0, fixed: dict[str, float] | N
         if finite.size == 0:
             continue
         center, sigma = float(np.median(finite)), _robust_sigma(values)
-        cuts[metric] = center - nsigma * sigma if direction == "lower" else center + nsigma * sigma
+        step = OFFSET_DEFAULT_CUTS.get(metric, -nsigma * sigma)
+        cuts[metric] = center + step if direction == "lower" else center - step
     return cuts
 
 
@@ -440,7 +449,7 @@ def plot_selection(table: Table, cuts: dict, keep: np.ndarray, out_path: str | N
     from ..path import NameHandler
 
     directions = directions_of(table)
-    metrics = [m for m in directions if m not in CATEGORICAL_METRICS]
+    metrics = [m for m in directions if m not in CATEGORICAL_METRICS and m not in THRESHOLD_DEFAULT_CUTS]
     rows = _pair_rows(metrics)
     if not rows:
         return None
@@ -469,7 +478,8 @@ def plot_selection(table: Table, cuts: dict, keep: np.ndarray, out_path: str | N
         if flag_metric and flag_metric in cuts
         else np.zeros(len(table), dtype=bool)
     ) & usable
-    passed = usable & ~flag_rejected
+    off_cut = {m: ~apply_cuts(table, {m: cuts[m]}) & usable for m in THRESHOLD_DEFAULT_CUTS if m in cuts}
+    passed = usable & ~flag_rejected & apply_cuts(table, {m: cuts[m] for m in off_cut})
     quality = apply_cuts(table, {m: v for m, v in cuts.items() if m not in CATEGORICAL_METRICS})
     groups, legend_rows = [], [[("kept", "o", "0.55"), ("rejected", "x", "0.55")]]
     if passed.any():
@@ -485,6 +495,12 @@ def plot_selection(table: Table, cuts: dict, keep: np.ndarray, out_path: str | N
         if mask.any():
             beneath.append((mask, color, alpha))
             legend_rows.append([(f"{int(mask.sum())} {cause}", "x", color)])
+    for metric, out in off_cut.items():
+        if out.any():
+            passing = int((out & apply_cuts(table, {m: v for m, v in cuts.items() if m != metric})).sum())
+            label = f"{int(out.sum())} rejected by {metric.upper()} ({passing} pass quality cuts)"
+            groups.append((label, out & ~flag_rejected, "magenta"))
+            legend_rows.append([(label, "x", "magenta")])
     if flag_rejected.any():
         name, allowed = flag_metric.upper(), int(cuts[flag_metric]) | PPFLAG_INFORMATIONAL
         bits = np.where(np.isfinite(flags), flags, 0).astype(np.int64)
@@ -584,6 +600,7 @@ def plot_selection(table: Table, cuts: dict, keep: np.ndarray, out_path: str | N
     # Second line, because a categorical cut has no panel and its cost is otherwise
     # invisible: with PPFLAG the points are coloured but nothing says how many it removed.
     rejected = rejection_counts(table[usable], cuts)
+    rejected = {m: n for m, n in rejected.items() if m not in off_cut or n[0]}
     if rejected:
         sign = {"lower": "≤", "higher": "≥"}
 
