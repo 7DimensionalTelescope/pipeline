@@ -23,14 +23,11 @@ if TYPE_CHECKING:
         handlers: list
 
     class PreprocessNode(ConfigNode):
-        max_offset: int
         n_sigma: int
         n_head_blocks: int
         use_multi_device: bool
         use_multi_thread: bool
         device: Any
-        ignore_sanity_if_no_match: bool
-        ignore_lenient_keys_if_no_match: bool
         reprocess_on_better_match: bool
         reuse_recorded_masters: bool
         designated_masterframes: Any

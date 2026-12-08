@@ -20,14 +20,11 @@ logging:
     - file
 
 preprocess:
-  max_offset: 300
   n_sigma: 5  # bad pixel mask criterion
   n_head_blocks: 9
   use_multi_device: False
   use_multi_thread: False
   device: 
-  ignore_sanity_if_no_match: true
-  ignore_lenient_keys_if_no_match: true
   reprocess_on_better_match: false  # also rebuild when a closer master is now available, not just when one was regenerated
   reuse_recorded_masters: false  # reuse each frame's recorded masters (image_qa_dependency); designations win
   designated_masterframes:  # manual override instead of generation/search; master/science frames that did not use these are rebuilt

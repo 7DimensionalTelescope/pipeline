@@ -32,6 +32,7 @@ from ..const import (
     NAME_TYPE_DARK,
     NAME_TYPE_FLAT,
     NAME_TYPE_MASTER,
+    MASTERFRAME_MAX_DATE_OFFSET,
 )
 
 
@@ -126,10 +127,7 @@ class RelaxationFlags:
 def tolerant_search(
     template,
     dtype: Literal["bias", "dark", "flat"],
-    max_offset=30,
     future=False,
-    ignore_sanity_if_no_match=False,
-    ignore_lenient_keys_if_no_match=False,
     logger=None,
     library=None,
 ) -> tuple[str | None, RelaxationFlags]:
@@ -154,7 +152,6 @@ def tolerant_search(
     def _search(search_template, **kwargs):
         return search_with_date_offsets(
             search_template,
-            max_offset=max_offset,
             future=future,
             n_binning=n_binning,
             logger=logger,
@@ -184,11 +181,10 @@ def tolerant_search(
         if searched:
             return searched
 
-        if ignore_sanity_if_no_match:
-            sanity_flags = replace(flags, ignored_sanity=True)
-            searched = _search_with_lenient_key_tries(search_template, sanity_flags, ignore_sanity=True, **kwargs)
-            if searched:
-                return searched
+        sanity_flags = replace(flags, ignored_sanity=True)
+        searched = _search_with_lenient_key_tries(search_template, sanity_flags, ignore_sanity=True, **kwargs)
+        if searched:
+            return searched
 
         return None
 
@@ -197,15 +193,12 @@ def tolerant_search(
         if searched:
             return searched
 
-        if ignore_lenient_keys_if_no_match:
-            lenient_template = _build_lenient_template(search_template, dtype)
-            lenient_flags = replace(flags, ignored_lenient_keys=True)
+        lenient_template = _build_lenient_template(search_template, dtype)
+        lenient_flags = replace(flags, ignored_lenient_keys=True)
 
-            searched = _search_with_binning_tries(
-                lenient_template, lenient_flags, ignore_sanity=ignore_sanity, **kwargs
-            )
-            if searched:
-                return searched
+        searched = _search_with_binning_tries(lenient_template, lenient_flags, ignore_sanity=ignore_sanity, **kwargs)
+        if searched:
+            return searched
 
         return None
 
@@ -249,7 +242,7 @@ def tolerant_search(
 
 def search_with_date_offsets(
     template,
-    max_offset=30,
+    max_offset=MASTERFRAME_MAX_DATE_OFFSET,
     lower_offset=None,
     upper_offset=None,
     future=False,

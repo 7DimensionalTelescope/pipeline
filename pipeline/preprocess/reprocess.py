@@ -510,9 +510,6 @@ def master_selection(section, is_pipeline: bool = True) -> dict:
         for role, path, images in (_parse_designation(e, is_pipeline) for e in _designation_entries(section))
     ]
     return {
-        "max_offset": _preprocess_value(section, "max_offset"),
-        "ignore_sanity_if_no_match": bool(_preprocess_value(section, "ignore_sanity_if_no_match")),
-        "ignore_lenient_keys_if_no_match": bool(_preprocess_value(section, "ignore_lenient_keys_if_no_match")),
         "reuse_recorded_masters": bool(_preprocess_value(section, "reuse_recorded_masters")),
         "designated_masterframes": designated or None,
     }

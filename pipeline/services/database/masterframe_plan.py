@@ -25,6 +25,7 @@ from ...const import (
     MASTER_FRAME_DIR,
     MASTER_FRAME_DIR_2,
     MASTER_IMAGE_TYPES,
+    MASTERFRAME_MAX_DATE_OFFSET,
     NUM_MIN_CALIB,
     REF_DIR,
 )
@@ -84,8 +85,7 @@ WHERE m.image_group = %s AND m.image_type = ANY(%s) AND d.dependency_role = ANY(
 """
 
 _CONFIGS = """
-SELECT DISTINCT ON (p.name) u.unit, ROW(p.name, p.max_offset, p.ignore_sanity_if_no_match,
-       p.ignore_lenient_keys_if_no_match, p.designated_masterframes)::text
+SELECT DISTINCT ON (p.name) u.unit, ROW(p.name, p.designated_masterframes)::text
 FROM process_status p JOIN unnest(%s::text[]) u(unit) ON p.name LIKE '%%\\_' || u.unit
 WHERE p.config_type = %s
 ORDER BY p.name, p.updated_at DESC NULLS LAST, p.id DESC
@@ -156,7 +156,7 @@ def fingerprint_parts(units: Iterable[str]) -> Dict[str, dict]:
     digests = {part: dict(free_query(_DIGEST.format(sql), params)) for part, (sql, params) in queries.items()}
     common = [__version__, MIN_PREPROC_RUNTIME_VERSION, NUM_MIN_CALIB, MASTER_FRAME_DIR, MASTER_FRAME_DIR_2]
     common += [DISK_CHANGE_NIGHTDATE, DISK_CHANGE_NIGHTDATE_2, _file_sha(os.path.join(REF_DIR, "preproc_base.yml"))]
-    common += [_file_sha(os.path.join(REF_DIR, "qa", "preprocess.json"))]
+    common += [_file_sha(os.path.join(REF_DIR, "qa", "preprocess.json")), MASTERFRAME_MAX_DATE_OFFSET]
     parts = {}
     for unit in units:
         changelog = os.path.join(REF_DIR, f"InstrumEvent/changelog_unit{int(unit[3:])}.txt")

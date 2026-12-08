@@ -1,21 +1,19 @@
 #!/usr/bin/env python
 """
-Fill the master-selection columns of process_status (max_offset, ignore_sanity_if_no_match,
-ignore_lenient_keys_if_no_match, reuse_recorded_masters, designated_masterframes; added 2026-11-12)
-for the preprocess configs Preprocess has not rewritten since. masterframe_association reads them
-there and opens no yml; a row whose three search settings are NULL is searched with the base settings
-and reported 'settings-unrecorded'.
+Fill the master-selection columns of process_status (reuse_recorded_masters, designated_masterframes;
+added 2026-11-12) for the preprocess configs Preprocess has not rewritten since. masterframe_association
+reads them there and opens no yml.
 
 Scope: every preprocess row of process_status, or the rows named by --config. Each row's config_file
 is read as plain YAML (no Configuration object: their constructors write), its preprocess section goes
 through pipeline.preprocess.reprocess.master_selection, the same function Preprocess writes with, and
-ProcessStatus.update_data writes the five values to the row (a None as SQL NULL). A designation path
+ProcessStatus.update_data writes the two values to the row (a None as SQL NULL). A designation path
 that does not exist is resolved by its basename on disk, as Preprocess does.
 
 An update moves the row's updated_at (the table's trigger update_process_status_updated_at).
 
-A dry run reads the ymls and writes nothing; both print the counts: relaxations on / off, rows without
-a file, unreadable files, designations (relaxations mixed: one of the two on).
+A dry run reads the ymls and writes nothing; both print the counts: rows without a file, unreadable
+files, designations.
 
 Run it from the development checkout: the deployed ProcessStatusTable does not have the new fields.
 
@@ -96,8 +94,6 @@ def main() -> int:
             _log(f"[error] id {row_id} {config_file} :: {type(e).__name__}: {e}")
             total["unreadable"] += 1
             continue
-        relaxed = {values["ignore_sanity_if_no_match"], values["ignore_lenient_keys_if_no_match"]}
-        total[f"relaxations {'mixed' if len(relaxed) > 1 else 'on' if True in relaxed else 'off'}"] += 1
         if values["designated_masterframes"] is not None:
             total["designations"] += 1
             _log(f"[designation] id {row_id} {name}: {json.dumps(values)}")

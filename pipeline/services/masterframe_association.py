@@ -22,7 +22,6 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 import psycopg
-import yaml
 
 from ..const import (
     BIAS_DEPENDENCY_ROLE,
@@ -37,9 +36,9 @@ from ..const import (
     FLAT_DEPENDENCY_ROLE,
     IMAGE_GROUP_MASTERFRAME,
     MASTER_IMAGE_TYPES,
+    MASTERFRAME_MAX_DATE_OFFSET,
     NAME_TYPE_MASTER,
     NUM_MIN_CALIB,
-    REF_DIR,
     instrum_log,
 )
 from ..path.cam_tracker import get_camera_serial
@@ -111,8 +110,7 @@ SELECT config_file, config_type, nightdate::text, unit, object, filter FROM proc
 """
 
 _PREPROCESS_CONFIGS = """
-SELECT DISTINCT ON (name) name, config_file, max_offset, ignore_sanity_if_no_match, ignore_lenient_keys_if_no_match,
-       reuse_recorded_masters, designated_masterframes
+SELECT DISTINCT ON (name) name, config_file, reuse_recorded_masters, designated_masterframes
 FROM process_status WHERE config_type = %s
 ORDER BY name, updated_at DESC NULLS LAST, id DESC
 """
@@ -198,14 +196,11 @@ class _Library:
             self.registered_path[name] = path
         copies = free_query(_BINNED_COPIES, [IMAGE_GROUP_MASTERFRAME, CALIB_TYPE_FLAT, FLAT_DEPENDENCY_ROLE])
         self.copies = {_stem(copy): source for copy, source in copies}
-        with open(os.path.join(REF_DIR, "preproc_base.yml")) as f:
-            self.base = _read_settings(yaml.safe_load(f))
         self.configs = None
         self.cameras, self.groups_of, self.dirs = {}, {}, {}
-        self.searches, self.ingredients, self.settings, self.designations = {}, {}, {}, {}
+        self.searches, self.ingredients, self.designations = {}, {}, {}
         self.inventories, self.edges = {}, {}
         self.skipped, self.globs, self.sibling_sources, self.blind = [], [], {}, {}
-        self.unrecorded = set()
         for stem in sorted(self.veto - set(self.registered_path)):
             try:
                 name = NameHandler(f"{stem}.fits")
@@ -366,39 +361,13 @@ def _stem(path: str) -> str:
     return os.path.basename(path).removesuffix(".fits")
 
 
-def _read_settings(yml: dict, default_max_offset: Optional[int] = None) -> Tuple[int, bool, bool]:
-    """(max_offset, ignore_sanity_if_no_match, ignore_lenient_keys_if_no_match) of a preprocess yml."""
-    section = (yml or {}).get("preprocess") or {}
-    return (
-        section.get("max_offset") or default_max_offset,
-        bool(section.get("ignore_sanity_if_no_match")),
-        bool(section.get("ignore_lenient_keys_if_no_match")),
-    )
-
-
 def _row_of(library: _Library, night: str, unit: str) -> Optional[SimpleNamespace]:
     """process_status row of a unit-night's preprocess config: config_file and the master-selection columns."""
     if library.configs is None:
-        keys = ["config_file", "max_offset", "ignore_sanity_if_no_match", "ignore_lenient_keys_if_no_match"]
-        keys += ["reuse_recorded_masters", "designated_masterframes"]
+        keys = ["config_file", "reuse_recorded_masters", "designated_masterframes"]
         rows = free_query(_PREPROCESS_CONFIGS, [CONFIG_TYPE_PREPROCESS])
         library.configs = {name: SimpleNamespace(**dict(zip(keys, rest))) for name, *rest in rows}
     return library.configs.get(f"{night}_{unit}")
-
-
-def _settings_of(library: _Library, night: str, unit: str) -> Tuple[int, bool, bool]:
-    """Search settings of a unit-night as its process_status row records them; the base without a row or record."""
-    if (night, unit) not in library.settings:
-        row = _row_of(library, night, unit)
-        settings = library.base
-        if row is not None:
-            recorded = (row.max_offset, row.ignore_sanity_if_no_match, row.ignore_lenient_keys_if_no_match)
-            if recorded == (None, None, None):
-                library.unrecorded.add((night, unit))
-            else:
-                settings = (recorded[0] or library.base[0], bool(recorded[1]), bool(recorded[2]))
-        library.settings[(night, unit)] = settings
-    return library.settings[(night, unit)]
 
 
 def _unmodeled(row: Optional[SimpleNamespace]) -> List[str]:
@@ -470,28 +439,19 @@ def _designated(library: _Library, owner: Tuple[str, str], role: str, template: 
     return {"path": chosen, "source": chosen, "rule": "designated", "defects": defects}
 
 
-def _search(library: _Library, template: str, dtype: str, settings: Tuple[int, bool, bool]) -> dict:
+def _search(library: _Library, template: str, dtype: str) -> dict:
     """tolerant_search over the library, memoized: the selected master, its rule and defects."""
-    key = (template, dtype, settings)
+    key = (template, dtype)
     if key not in library.searches:
         handler = signal.getsignal(signal.SIGINT)
         from ..preprocess.utils import tolerant_search
 
         signal.signal(signal.SIGINT, handler)  # importing preprocess imports services.queue, which ignores SIGINT
-        max_offset, ignore_sanity, ignore_lenient = settings
         while key not in library.searches:
             library.skipped, library.globs = [], []
             unresolved = None
             try:
-                found, flags = tolerant_search(
-                    template,
-                    dtype,
-                    max_offset=max_offset,
-                    future=True,
-                    ignore_sanity_if_no_match=ignore_sanity,
-                    ignore_lenient_keys_if_no_match=ignore_lenient,
-                    library=library,
-                )
+                found, flags = tolerant_search(template, dtype, future=True, library=library)
             except _Unresolved as e:
                 unresolved = e.args[0]
             except psycopg.Error:
@@ -506,7 +466,7 @@ def _search(library: _Library, template: str, dtype: str, settings: Tuple[int, b
                 library.searches[key] = _selected(library, template, dtype, found, flags)
             if unresolved:
                 _resolve(library, unresolved)
-        library.searches[key] = _root_blind_check(library, template, dtype, settings, library.searches[key])
+        library.searches[key] = _root_blind_check(library, template, dtype, library.searches[key])
     return library.searches[key]
 
 
@@ -516,14 +476,14 @@ def _root_gap(night: date, boundary: str) -> int:
     return (night - first).days + 1 if night >= first else (first - night).days
 
 
-def _root_blind_check(library: _Library, template: str, dtype: str, settings: tuple, answer: dict) -> dict:
+def _root_blind_check(library: _Library, template: str, dtype: str, answer: dict) -> dict:
     """other-disk-root defect from a root-blind rerun of the search, where a boundary can matter."""
     text = get_nightdate(template)
     night = text and date.fromisoformat(text)
     gaps = [
         g
         for b in (DISK_CHANGE_NIGHTDATE, DISK_CHANGE_NIGHTDATE_2)
-        if night and (g := _root_gap(night, b)) <= settings[0]
+        if night and (g := _root_gap(night, b)) <= MASTERFRAME_MAX_DATE_OFFSET
     ]
     if not gaps:
         return answer
@@ -533,16 +493,16 @@ def _root_blind_check(library: _Library, template: str, dtype: str, settings: tu
     far = rec and abs((date.fromisoformat(rec["nightdate"]) - night).days) >= gap
     if found and "+" not in answer["rule"] and not far:
         return answer
-    blind = _blind_search(library, template, dtype, settings)
+    blind = _blind_search(library, template, dtype)
     if blind is None or (found and _stem(blind) == _stem(found)):
         return answer
     root = os.path.dirname(os.path.dirname(os.path.dirname(blind)))
     return dict(answer, defects=answer["defects"] + [("other-disk-root", template, f"{_stem(blind)} on {root}")])
 
 
-def _blind_search(library: _Library, template: str, dtype: str, settings: tuple) -> Optional[str]:
+def _blind_search(library: _Library, template: str, dtype: str) -> Optional[str]:
     """Master tolerant_search takes when every night's masters are visible under the template's root, memoized."""
-    key = ("search", template, dtype, settings)
+    key = ("search", template, dtype)
     if key not in library.blind:
         from ..preprocess.utils import tolerant_search
 
@@ -552,20 +512,11 @@ def _blind_search(library: _Library, template: str, dtype: str, settings: tuple)
             sanity_check=lambda path: library.sanity_check(_blind_path(library, path)),
             human_rejected=lambda path: library.human_rejected(_blind_path(library, path)),
         )
-        max_offset, ignore_sanity, ignore_lenient = settings
         while key not in library.blind:
             library.skipped, library.globs = [], []
             unresolved = None
             try:
-                found, _ = tolerant_search(
-                    template,
-                    dtype,
-                    max_offset=max_offset,
-                    future=True,
-                    ignore_sanity_if_no_match=ignore_sanity,
-                    ignore_lenient_keys_if_no_match=ignore_lenient,
-                    library=view,
-                )
+                found, _ = tolerant_search(template, dtype, future=True, library=view)
             except _Unresolved as e:
                 unresolved = e.args[0]
             except ValueError:
@@ -809,23 +760,9 @@ def _registry_issues(library: _Library, path: str, rec: dict) -> List[str]:
 
 
 def _answer(library: _Library, template: str, dtype: str, owner: Tuple[str, str], role: str) -> dict:
-    """The owner yml's designation for the role, else the search under the base settings."""
+    """The owner yml's designation for the role, else the search."""
     designated = _designated(library, owner, role, template)
-    return designated or _search(library, template, dtype, library.base)
-
-
-def _select(library: _Library, template: str, dtype: str, owner: Tuple[str, str], role: str) -> dict:
-    """Answer for one role; stale-config when the recorded settings would answer a search otherwise."""
-    answer = _answer(library, template, dtype, owner, role)
-    settings = _settings_of(library, *owner)
-    if settings != library.base and answer["rule"] != "designated":
-        yml = _search(library, template, dtype, settings)
-        if (yml["path"], yml["rule"]) != (answer["path"], answer["rule"]):
-            yml_answer = f"{yml['path'] and _stem(yml['path'])} ({yml['rule']})"
-            base_answer = f"{answer['path'] and _stem(answer['path'])} ({answer['rule']})"
-            detail = f"yml {settings}: {yml_answer}; base {library.base}: {base_answer}"
-            answer = dict(answer, defects=answer["defects"] + [("stale-config", template, detail)])
-    return answer
+    return designated or _search(library, template, dtype)
 
 
 def _ingredients(library: _Library, path: str) -> Dict[str, dict]:
@@ -846,10 +783,10 @@ def _ingredients(library: _Library, path: str) -> Dict[str, dict]:
 def _planned(library: _Library, path: str, owner: Tuple[str, str], is_flat: bool) -> Dict[str, dict]:
     """bias (and flatdark for a flat) the searches at a master's unit-night select."""
     handler = PathHandler(path)
-    roles = {"bias": _select(library, handler.preprocess._mbias[0], CALIB_TYPE_BIAS, owner, CALIB_TYPE_BIAS)}
+    roles = {"bias": _answer(library, handler.preprocess._mbias[0], CALIB_TYPE_BIAS, owner, CALIB_TYPE_BIAS)}
     if is_flat:
         handler.name.exptime = "*"
-        roles["flatdark"] = _select(library, handler.preprocess._mdark[0], CALIB_TYPE_DARK, owner, "flatdark")
+        roles["flatdark"] = _answer(library, handler.preprocess._mdark[0], CALIB_TYPE_DARK, owner, "flatdark")
     return roles
 
 
@@ -925,7 +862,7 @@ def _templates(night: str, unit: str, nbin, gain, camera: str, exptime, filt) ->
 def _frame_roles(library: _Library, night: str, unit: str, templates: List[str]) -> Dict[str, dict]:
     """The seven roles of a raw science group."""
     dtypes = [CALIB_TYPE_BIAS, CALIB_TYPE_DARK, CALIB_TYPE_FLAT]
-    roles = {d: _select(library, t, d, (night, unit), d) for d, t in zip(dtypes, templates)}
+    roles = {d: _answer(library, t, d, (night, unit), d) for d, t in zip(dtypes, templates)}
     dark, flat = roles[CALIB_TYPE_DARK], roles[CALIB_TYPE_FLAT]
     dark = _ingredients(library, dark["source"]) if dark["source"] else {}
     if flat["rule"] == "designated":
@@ -1030,14 +967,6 @@ def _count_unmodeled(library: _Library, tally: Counter, night: str, unit: str, n
         tally[(night, unit, None, row.config_file, "unmodeled", issue)] += n
 
 
-def _count_unrecorded(library: _Library, tally: Counter, counts: Counter) -> None:
-    """One row per unit-night searched with the base settings because its row records none; n = its target rows."""
-    for night, unit in sorted(library.unrecorded):
-        detail = f"max_offset / ignore_*_if_no_match not recorded in process_status; base {library.base} used"
-        config = _row_of(library, night, unit).config_file
-        tally[(night, unit, None, config, "settings-unrecorded", detail)] += counts.get((night, unit), 0)
-
-
 @contextmanager
 def _changelog_cached():
     """Each unit's changelog and wall nightdates read once while a run lasts."""
@@ -1102,7 +1031,6 @@ def associate(
             rows[i] = {**frame, "n_binning": nbin, "gain": gain, "camera": key[4], **columns}
     for (night, unit), n in Counter((r[1], r[2]) for r in frames).items():
         _count_unmodeled(library, tally, night, unit, n)
-    _count_unrecorded(library, tally, Counter((r[1], r[2]) for r in frames))
     for night, unit, role, template, code, detail, n in unknown:
         tally[(night, unit, role, template, code, detail)] += n
     frame_columns = ["raw_path", "nightdate", "unit", "obj", "filter", "exptime", "n_binning", "gain", "camera"]
@@ -1157,7 +1085,6 @@ def associate_masters(
         row.update(_offsets(row, rec["nightdate"], {"bias": None, "flatdark": None}))
         _count_unmodeled(library, tally, rec["nightdate"], rec["unit"], 1)
         rows.append(row)
-    _count_unrecorded(library, tally, Counter((r["nightdate"], r["unit"]) for r in rows))
     columns = ["master", "master_path", "type", "nightdate", "unit", "state", "n_raw", "sanity", "rebuilt"]
     columns += [c for role in ("bias", "flatdark") for c in _role_columns(library, role, None)]
     return pd.DataFrame(rows, columns=columns), _defect_table(tally)
