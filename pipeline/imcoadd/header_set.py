@@ -267,14 +267,14 @@ class InputHeaderSet:
     @property
     def coadd_selection_extrema(self) -> dict[str, tuple[float, str]]:
         """Worst value among the coadded inputs, per metric the selection used."""
-        from ..select.select import CATEGORICAL_METRICS, collect_metrics, directions_of
+        from ..select.select import CATEGORICAL_METRICS, THRESHOLD_DEFAULT_CUTS, collect_metrics, directions_of
 
         metrics = {name: ((key,), direction) for name, (key, direction) in self.selection_metrics.items()}
         table, used_keys = collect_metrics(self.names, self.headers, metrics=metrics or None)
         directions = directions_of(table)
         extrema = {}
         for metric in table.colnames:
-            if metric == "name" or metric in CATEGORICAL_METRICS:
+            if metric == "name" or metric in CATEGORICAL_METRICS or metric in THRESHOLD_DEFAULT_CUTS:
                 continue
             values = np.asarray(table[metric], dtype=float)
             values = values[np.isfinite(values)]
