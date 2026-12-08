@@ -58,9 +58,6 @@ class ProcessStatusTable:
     # Last, to stay aligned with ALTER TABLE ADD COLUMN, which appends at the end of the row.
     dispatch: Optional[str] = None
     # master selection of a preprocess config, written by Preprocess; None in from_file, so never an identity key.
-    max_offset: Optional[int] = None
-    ignore_sanity_if_no_match: Optional[bool] = None
-    ignore_lenient_keys_if_no_match: Optional[bool] = None
     reuse_recorded_masters: Optional[bool] = None
     designated_masterframes: Optional[List[dict]] = None
 

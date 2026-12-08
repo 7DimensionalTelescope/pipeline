@@ -30,6 +30,7 @@ BIAS_LEVEL = 513  # ADU
 EGAIN_2750 = 0.2562  # e-/ADU at camera GAIN 2750
 DEFAULT_EXPTIME = 100.0  # s
 NUM_MIN_CALIB = 5  # 2
+MASTERFRAME_MAX_DATE_OFFSET = 300  # days
 
 
 # lazy load variables

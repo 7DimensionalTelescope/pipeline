@@ -21,6 +21,7 @@ from ..config import PreprocConfiguration
 from ..config.utils import get_key
 from ..services.setup import BaseSetup
 from ..const import HEADER_KEY_MAP, CALIB_TYPE_BIAS, CALIB_TYPE_DARK, CALIB_TYPE_FLAT, CALIB_TYPES, NAME_TYPE_MASTER
+from ..const import MASTERFRAME_MAX_DATE_OFFSET
 from ..const.sciproc import REJECTION_PROCESS_HEADER_KEY
 from ..services.utils import acquire_available_gpu
 from ..services.checker import Checker
@@ -739,29 +740,21 @@ class Preprocess(BaseSetup, Checker, DatabaseHandler, ReprocessMixin):
         """
         self.logger.info(f"[Group {self._current_group+1}] Fetching a nominal master {dtype}")
         # existing_data can be either on-date or off-date
-        max_offset = self.config_node.preprocess.max_offset
-        ignore_sanity = get_key(self.config_node.preprocess, "ignore_sanity_if_no_match", False)
-        ignore_lenient = get_key(self.config_node.preprocess, "ignore_lenient_keys_if_no_match", False)
-        self.logger.debug(f"[Group {self._current_group+1}] ignore_sanity: {ignore_sanity}")
-        self.logger.debug(f"[Group {self._current_group+1}] ignore_lenient: {ignore_lenient}")
         self.logger.debug(f"[Group {self._current_group+1}] Masterframe Search ({dtype}) Template: {template}")
         existing_mframe_file, relaxation_flags = prep_utils.tolerant_search(
             template,
             dtype,
-            max_offset=max_offset,
             future=True,
-            ignore_sanity_if_no_match=ignore_sanity,
-            ignore_lenient_keys_if_no_match=ignore_lenient,
             logger=self.logger,
         )
 
         if not existing_mframe_file:
             self.logger.error(
-                f"[Group {self._current_group+1}] No pre-existing master {dtype} found in place of {template} within {max_offset} days",
+                f"[Group {self._current_group+1}] No pre-existing master {dtype} found in place of {template} within {MASTERFRAME_MAX_DATE_OFFSET} days",
                 MasterFrameNotFoundError,
             )
             raise PreprocessError.MasterFrameNotFoundError(
-                f"No pre-existing master {dtype} found in place of {template} within {max_offset} days"
+                f"No pre-existing master {dtype} found in place of {template} within {MASTERFRAME_MAX_DATE_OFFSET} days"
             )
 
         if relaxation_flags.ignored_binning:
@@ -816,7 +809,6 @@ class Preprocess(BaseSetup, Checker, DatabaseHandler, ReprocessMixin):
             )
             return
 
-        max_offset = self.config_node.preprocess.max_offset
         path = PathHandler(template)
         path.name.exptime = "*"
         flatdark_template = path.preprocess._masterframe
@@ -825,19 +817,16 @@ class Preprocess(BaseSetup, Checker, DatabaseHandler, ReprocessMixin):
         existing_flatdark_file, flatdark_relaxation_flags = prep_utils.tolerant_search(
             flatdark_template,
             CALIB_TYPE_DARK,
-            max_offset=max_offset,
             future=True,
-            ignore_sanity_if_no_match=get_key(self.config_node.preprocess, "ignore_sanity_if_no_match", False),
-            ignore_lenient_keys_if_no_match=get_key(self.config_node.preprocess, "ignore_lenient_keys_if_no_match", False),  # fmt: skip
         )  # search closest date first, minimum exptime if multiple found
         if not existing_flatdark_file:
             self.logger.error(
-                f"[Group {self._current_group+1}] No pre-existing master flatdark found in place of {flatdark_template} within {max_offset} days",
+                f"[Group {self._current_group+1}] No pre-existing master flatdark found in place of {flatdark_template} within {MASTERFRAME_MAX_DATE_OFFSET} days",
                 MasterFrameNotFoundError,
             )
 
             raise PreprocessError.MasterFrameNotFoundError(
-                f"No pre-existing master flatdark found in place of {flatdark_template} within {max_offset} days"
+                f"No pre-existing master flatdark found in place of {flatdark_template} within {MASTERFRAME_MAX_DATE_OFFSET} days"
             )
 
         flatdark_sanity = fits.getval(existing_flatdark_file, "SANITY")
