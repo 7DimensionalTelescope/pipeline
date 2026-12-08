@@ -350,7 +350,8 @@ def get_nightdate(fpath: str, use_dirname: bool = True) -> str | None:
         return None
 
 
-def get_gain(fpath):
+def get_gain(fpath, registered: int | None = None):
+    """gain: path token, else the raw-DB value, else the header"""
 
     key = HEADER_KEY_MAP["gain"]
 
@@ -364,6 +365,8 @@ def get_gain(fpath):
     gain = parse_from_path(fpath)
     if gain is not None:
         return gain
+    elif registered is not None:
+        return registered
     else:
         return get_header(fpath, force_return=True).get(key, None)
 

@@ -209,8 +209,9 @@ class NameHandler:
         self.abspath = [os.path.abspath(f) for f in self.input]
         # lapse("for abspath construction")
 
+        registered_gains = [None] * len(self.abspath)
         if use_db_unified_names:
-            unified_basenames = unified_names_from_paths(self.abspath)
+            unified_basenames, registered_gains = unified_names_from_paths(self.abspath, with_gain=True)
             # lapse("for unified name construction")
             self.basename = [u or os.path.basename(p) for u, p in zip(unified_basenames, self.abspath)]
         else:
@@ -333,6 +334,7 @@ class NameHandler:
         self.filter = filters if not self._single else filters[0]
         self._n_binning = nbinnings if not self._single else nbinnings[0]
         self._gain = gains if not self._single else gains[0]
+        self._registered_gain = registered_gains if not self._single else registered_gains[0]
         self._camera = cameras if not self._single else cameras[0]
         self.exptime = exptimes if not self._single else exptimes[0]
         self.exposure = self.exptime
@@ -552,10 +554,11 @@ class NameHandler:
         if (self._single and self._gain is not None) or (not self._single and all(g is not None for g in self._gain)):
             return self._gain
 
+        registered = getattr(self, "_registered_gain", None)
         if getattr(self, "_single", False):
-            return get_gain(self.abspath)
+            return get_gain(self.abspath, registered)
         else:
-            return [get_gain(p) for p in self.abspath]
+            return [get_gain(p, g) for p, g in zip(self.abspath, registered or [None] * len(self.abspath))]
 
     @gain.setter
     def gain(self, value):
