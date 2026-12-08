@@ -26,6 +26,7 @@ from ..services.utils import acquire_available_gpu
 from ..services.checker import Checker
 from ..services.database.image_qa import ImageQATable
 from ..services.database.handler import DatabaseHandler, database_failure
+from ..services.masterframe_association import _changelog_cached
 from ..utils.header import add_padding, get_header, read_header_file, update_padded_header_smart
 from ..errors import PreprocessError, MasterFrameNotFoundError
 from ..path import PathHandler, NameHandler
@@ -126,6 +127,7 @@ class Preprocess(BaseSetup, Checker, DatabaseHandler, ReprocessMixin):
 
         return tasks
 
+    @_changelog_cached()
     def initialize(self):
 
         self.logger.info("Initializing Preprocess")
@@ -217,6 +219,7 @@ class Preprocess(BaseSetup, Checker, DatabaseHandler, ReprocessMixin):
                         break
             self.logger.debug(f"[Group {i+1}] {groupname}")
 
+    @_changelog_cached()
     def run(
         self,
         device_id=None,
