@@ -277,6 +277,7 @@ class ImCoadd(
         self.input_headers = InputHeaderSet.from_files(self.input_images)
         if self._output_filter is not None:
             self.input_headers.output_filter = self._output_filter
+        self.input_headers.pinned_center = get_key(self.config_node.imcoadd, "deprojection_center")
         self.input_headers.input_label = self._input_label
         self.input_headers.extra_core_keys = self._extra_header_keys
         self.input_headers.max_core_keys = self._max_header_keys

@@ -54,6 +54,7 @@ class InputHeaderSet:
         self.coadd_provenance: dict[str, tuple] = {}
         self.selection_metrics: dict[str, tuple[str, str]] = {}
         self.output_filter: str | None = None
+        self.pinned_center: str | None = None
         self.input_label: str = "single exposures"
         self.extra_core_keys: tuple = ()
         self.max_core_keys: tuple = ()
@@ -300,6 +301,9 @@ class InputHeaderSet:
         """RA,Dec string for SWarp's CENTER_TYPE=MANUAL.
         Tile objects use the predefined sky-grid center; otherwise fall back
         to the first unmasked frame's OBJCTRA/OBJCTDEC."""
+        if self.pinned_center:
+            ra, dec = (value.strip().replace(" ", ":") for value in str(self.pinned_center).split(","))
+            return f"{ra},{dec}"
         obj = self.obj
         # 	Tile object (e.g. T01026)
         if self.is_tile_center:

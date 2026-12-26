@@ -126,6 +126,7 @@ imcoadd:
       weight_map_policy: white-noise  # off | weighted-mean | white-noise | colored-noise
   coverage_policy: union  # union | intersection; intersection keeps only the geometric overlap of every input
   match_swarp_size: true  # in-memory coadd grid (reproject-first and direct): SWarp IMAGE_SIZE from 7dt.swarp; false = tight bounding box of the inputs
+  deprojection_center:  # output grid center 'RA,Dec', e.g. '02:17:37.01,-05:03:13.00' or in degrees; empty =  OBJCTRA/OBJCTDEC of the first input
   image_selection: false  # False, 'auto' or 'interactive'; multi-epoch only
   image_selection_cuts:  # pinned cuts, e.g. {seeing: '<=2.8', bin2fwhm: '<=5.6'}; rest automatic
   image_selection_source:  # 'db' (image_qa, one query) or 'headers' (read every file)
