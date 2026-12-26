@@ -36,9 +36,13 @@ def _dispatch(scheduler, method, args):
             scratch_total_gb=args.get("scratch_total_gb"),
         )
     if method == "set_pid":
-        return scheduler.set_dispatch_pid(args["index"], args["server"], args["pid"])
+        return scheduler.set_dispatch_pid(args["index"], args["server"], args["pid"], args.get("process_start"))
     if method == "release":
-        return scheduler.release_dispatch_task(args["index"], args["server"])
+        return scheduler.release_dispatch_task(args["index"], args["server"], args.get("process_start"))
+    if method == "unstarted":
+        return scheduler.unstarted_dispatch_tasks(args["server"])
+    if method == "release_unstarted":
+        return scheduler.release_unstarted_dispatch_tasks(args["server"], args["claims"])
     if method == "mark_done":
         scheduler.mark_done(args["index"], return_code=args["return_code"], pid=args.get("pid"))
         return True

@@ -71,6 +71,7 @@ DEFAULT_PREFETCH = 0
 # Deliberately narrow while a worker is new; no stage needs a GPU, so widen when ready.
 DEFAULT_CONFIG_TYPES = CONFIG_TYPE_SCIENCE
 RPC_TIMEOUT = 60.0
+RELEASE_UNSTARTED_INTERVAL = 600.0
 # Shutdown runs against TimeoutStopSec, so its RPCs get a much shorter leash than a live claim.
 SHUTDOWN_RPC_TIMEOUT = 10.0
 SHUTDOWN_GRACE_SECONDS = 10.0
@@ -85,6 +86,17 @@ REPORTED_RETURN_CODES = (
 )
 
 logger = logging.getLogger("pipeline.dispatch_worker")
+
+
+def config_running(config):
+    """True when a process of this host names the config in its command line"""
+    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if config.encode() in cmdline.read_bytes():
+                return True
+        except OSError:
+            pass
+    return False
 
 
 class ProtonScheduler:
@@ -129,11 +141,17 @@ class ProtonScheduler:
             scratch_total_gb=scratch_total_gb,
         )
 
-    def set_pid(self, index, server, pid):
-        return self._call("set_pid", index=index, server=server, pid=pid)
+    def set_pid(self, index, server, pid, process_start):
+        return self._call("set_pid", index=index, server=server, pid=pid, process_start=process_start)
 
-    def release(self, index, server):
-        return self._call("release", index=index, server=server)
+    def release(self, index, server, process_start):
+        return self._call("release", index=index, server=server, process_start=process_start)
+
+    def unstarted(self, server):
+        return self._call("unstarted", server=server)
+
+    def release_unstarted(self, server, claims):
+        return self._call("release_unstarted", server=server, claims=claims)
 
     def mark_done(self, index, return_code, pid=None):
         return self._call("mark_done", index=index, return_code=return_code, pid=pid)
@@ -162,6 +180,7 @@ class DispatchWorker:
         self._rpc_down = False
         self._active: dict[int, dict] = {}  # pid -> {index, config, proc}
         self._pending: list[dict] = []  # claimed but not yet started; only non-empty when prefetch > 0
+        self._next_release_unstarted = 0.0
 
     def _finish(self, entry, return_code):
         """Report a finished run with its RAW return code; 2 (Rejected) is a normal outcome."""
@@ -195,14 +214,19 @@ class DispatchWorker:
             cmd = Scheduler.build_command(task["config"], task["config_type"], task["input_type"], task["kwargs"])
             proc = subprocess.Popen(cmd, start_new_session=True)
         except Exception:
-            self.scheduler.release(index, self.server_name)
+            self.scheduler.release(index, self.server_name, task["process_start"])
             raise
 
         # Track before any further RPC. Releasing a claim whose child is alive lets the origin
         # start a second reduction over the same outputs; a row left at pid=0 costs nothing.
-        self._active[proc.pid] = {"index": index, "config": task["config"], "proc": proc}
+        self._active[proc.pid] = {
+            "index": index,
+            "config": task["config"],
+            "proc": proc,
+            "process_start": task["process_start"],
+        }
         try:
-            self.scheduler.set_pid(index, self.server_name, proc.pid)
+            self.scheduler.set_pid(index, self.server_name, proc.pid, task["process_start"])
         except Exception:
             logger.exception("Could not record pid for index %s on proton; the row keeps pid=0", index)
         logger.info("Started index %s pid=%s (%s)", index, proc.pid, os.path.basename(task["config"]))
@@ -259,7 +283,7 @@ class DispatchWorker:
         keep = []
         for task in self._pending:
             try:
-                self.scheduler.release(task["index"], self.server_name)
+                self.scheduler.release(task["index"], self.server_name, task["process_start"])
             except Exception:
                 logger.exception("Could not release prefetched index %s; leaving it claimed", task["index"])
                 keep.append(task)
@@ -267,10 +291,34 @@ class DispatchWorker:
             logger.info("Released %d prefetched claim(s)", len(self._pending) - len(keep))
         self._pending = keep
 
+    def _release_unstarted(self):
+        """Hand back claims this worker never received (RPC reply lost)."""
+        if self._stop or time.monotonic() < self._next_release_unstarted:
+            return
+        self._next_release_unstarted = time.monotonic() + RELEASE_UNSTARTED_INTERVAL
+        held = {entry["index"] for entry in (*self._active.values(), *self._pending)}
+        try:
+            lost = [
+                row
+                for row in self.scheduler.unstarted(self.server_name)
+                if row["index"] not in held and not config_running(row["config"])
+            ]
+            if lost and not self._stop:
+                claims = [(row["index"], row["process_start"]) for row in lost]
+                released = self.scheduler.release_unstarted(self.server_name, claims)
+                logger.warning(
+                    "Released %d claim(s) that never started: %s",
+                    len(released),
+                    ", ".join(os.path.basename(row["config"]) for row in lost if row["index"] in released),
+                )
+        except Exception:
+            logger.exception("Could not release unstarted claims; next try in %.0f s", RELEASE_UNSTARTED_INTERVAL)
+
     def run_once(self):
         self._reap_finished()
         if (self._drain or self._stop) and self._pending:
             self._release_pending()
+        self._release_unstarted()
         started = self._fill()
         if self._drain and not self._active and not self._pending and not self._drained_logged:
             self._drained_logged = True
@@ -371,7 +419,7 @@ class DispatchWorker:
                 if return_code in REPORTED_RETURN_CODES:
                     self._finish(entry, return_code)
                 else:
-                    self.scheduler.release(entry["index"], self.server_name)
+                    self.scheduler.release(entry["index"], self.server_name, entry["process_start"])
                     logger.info("Released index %s back to Ready (rc=%s)", entry["index"], return_code)
             except Exception:
                 # proton is unreachable; further RPCs would each burn a full timeout for nothing.

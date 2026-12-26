@@ -1791,7 +1791,7 @@ class Scheduler:
 
         return claimed
 
-    def set_dispatch_pid(self, index, server_name, pid):
+    def set_dispatch_pid(self, index, server_name, pid, process_start=None):
         """
         Record the worker PID reported by a worker host for a borrowed task.
 
@@ -1804,14 +1804,15 @@ class Scheduler:
         with self._db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                'UPDATE scheduler SET pid = ? WHERE "index" = ? AND dispatch = ? AND status = ?',
-                (int(pid), int(index), str(server_name), TASK_STATUS_PROCESSING),
+                'UPDATE scheduler SET pid = ? WHERE "index" = ? AND dispatch = ? AND status = ? '
+                "AND (? IS NULL OR process_start = ?)",
+                (int(pid), int(index), str(server_name), TASK_STATUS_PROCESSING, process_start, process_start),
             )
             updated = cursor.rowcount > 0
             conn.commit()
         return updated
 
-    def release_dispatch_task(self, index, server_name):
+    def release_dispatch_task(self, index, server_name, process_start=None):
         """
         Return a borrowed task to Ready on the origin scheduler without completing it.
 
@@ -1825,12 +1826,52 @@ class Scheduler:
             cursor = conn.cursor()
             cursor.execute(
                 "UPDATE scheduler SET status = ?, pid = 0, process_start = ?, process_end = ? "
-                'WHERE "index" = ? AND dispatch = ? AND status = ?',
-                (TASK_STATUS_READY, "", "", int(index), str(server_name), TASK_STATUS_PROCESSING),
+                'WHERE "index" = ? AND dispatch = ? AND status = ? AND (? IS NULL OR process_start = ?)',
+                (
+                    TASK_STATUS_READY,
+                    "",
+                    "",
+                    int(index),
+                    str(server_name),
+                    TASK_STATUS_PROCESSING,
+                    process_start,
+                    process_start,
+                ),
             )
             updated = cursor.rowcount > 0
             conn.commit()
         return updated
+
+    def unstarted_dispatch_tasks(self, server_name):
+        """Processing rows of a worker host with no pid on record."""
+        if not self.use_system_queue:
+            raise RuntimeError("unstarted_dispatch_tasks requires use_system_queue=True")
+
+        with self._db_connection() as conn:
+            rows = conn.execute(
+                'SELECT "index", config, process_start FROM scheduler WHERE status = ? AND dispatch = ? AND pid = 0',
+                (TASK_STATUS_PROCESSING, str(server_name)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def release_unstarted_dispatch_tasks(self, server_name, claims):
+        """Unstarted claims, as (index, process_start), back to Ready; returns the released indices."""
+        if not self.use_system_queue:
+            raise RuntimeError("release_unstarted_dispatch_tasks requires use_system_queue=True")
+
+        released = []
+        with self._db_connection() as conn:
+            for index, process_start in claims:
+                # process_start names the claim: a late RPC must not touch a row claimed again since
+                cursor = conn.execute(
+                    "UPDATE scheduler SET status = ?, process_start = ?, process_end = ? "
+                    'WHERE "index" = ? AND dispatch = ? AND status = ? AND pid = 0 AND process_start = ?',
+                    (TASK_STATUS_READY, "", "", int(index), str(server_name), TASK_STATUS_PROCESSING, process_start),
+                )
+                if cursor.rowcount:
+                    released.append(int(index))
+            conn.commit()
+        return released
 
     def is_all_done(self):
         if self.use_system_queue:
