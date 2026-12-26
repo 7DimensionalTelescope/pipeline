@@ -157,12 +157,6 @@ class NameType:
 #         self.hms = self.parts[5]
 
 
-def _splitext(basename: str) -> Tuple[str, str]:
-    """Extension split that keeps a fractional exptime, e.g. dark_0.1s_7DT02_... with no extension."""
-    stem, ext = os.path.splitext(basename)
-    return (basename, "") if ext[1:2].isdigit() else (stem, ext)
-
-
 # vectorized version of above
 class NameHandler:
     """
@@ -209,17 +203,22 @@ class NameHandler:
         self.abspath = [os.path.abspath(f) for f in self.input]
         # lapse("for abspath construction")
 
+        self.basename = [os.path.basename(p) for p in self.abspath]
+        # an "extension" that begins with a digit is a fractional exptime (dark_0.1s_...), not an extension
+        self.ext = ["" if ext[1:2].isdigit() else ext for ext in (os.path.splitext(b)[1] for b in self.basename)]
+        self.stem = [b[: len(b) - len(ext)] for b, ext in zip(self.basename, self.ext)]
+        frames = [i for i, ext in enumerate(self.ext) if ext != ".yml"]
         registered_gains = [None] * len(self.abspath)
-        if use_db_unified_names:
-            unified_basenames, registered_gains = unified_names_from_paths(self.abspath, with_gain=True)
+        if use_db_unified_names and frames:
+            unified_basenames, gains = unified_names_from_paths([self.abspath[i] for i in frames], with_gain=True)
             # lapse("for unified name construction")
-            self.basename = [u or os.path.basename(p) for u, p in zip(unified_basenames, self.abspath)]
-        else:
-            # lapse("for skipping unified name construction")
-            self.basename = [os.path.basename(p) for p in self.abspath]
+            for i, unified, gain in zip(frames, unified_basenames, gains):
+                registered_gains[i] = gain
+                if unified:
+                    self.basename[i] = unified
+                    self.stem[i], self.ext[i] = os.path.splitext(unified)
+        # lapse("for skipping unified name construction")
         # lapse("for basename construction")
-
-        self.stem, self.ext = (list(x) for x in zip(*(_splitext(b) for b in self.basename)))
         # lapse("for stem and ext construction")
 
         # if any(ext != ".fits" for ext in self.ext):
@@ -229,20 +228,22 @@ class NameHandler:
         # lapse("for parts construction")
 
         # --- 3. Determine raw vs processed for each input ---
-        # config
-        if all(ext == ".yml" for ext in self.ext):
-            self.type = [self._detect_config_type(parts) for parts in self.parts]
-            # a config stem names its night, so the search may run past the directory (an image's date token is not one)
-            self.nightdate = [get_nightdate(p, use_dirname=False) for p in self.input]
-        # image
-        else:
-            type_hints = [
-                const.NAME_TYPE_RAW if const.RAWDATA_DIR in p else None for p in self.abspath
-            ]  # this is ad-hoc for <=2024 path parsing
-            # lapse("for type hint construction")
+        type_hints = [
+            const.NAME_TYPE_RAW if const.RAWDATA_DIR in p else None for p in self.abspath
+        ]  # this is ad-hoc for <=2024 path parsing
+        # lapse("for type hint construction")
 
-            self.type = [self._detect_image_type(stem, type_hint) for stem, type_hint in zip(self.stem, type_hints)]
-            # lapse("for type construction")
+        self.type = []
+        for i, (parts, stem, ext, type_hint) in enumerate(zip(self.parts, self.stem, self.ext, type_hints)):
+            # config
+            if ext == ".yml":
+                self.type.append(self._detect_config_type(parts))
+                # a config stem names its night, so the search may run past the directory (an image's date token is not one)
+                self.nightdate[i] = get_nightdate(self.input[i], use_dirname=False)
+            # image
+            else:
+                self.type.append(self._detect_image_type(stem, type_hint))
+        # lapse("for type construction")
 
         if type_only:
             # fast mode: classification without per-file parsing (raw names can cost a DB query)
