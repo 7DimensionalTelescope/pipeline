@@ -34,6 +34,7 @@ import sys
 import textwrap
 import time
 import warnings
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -104,6 +105,14 @@ THRESHOLD_DEFAULT_CUTS = {"pntgdev": 30.0}  # arcmin, 0.5 deg
 OFFSET_DEFAULT_CUTS = {"depth": 1.0}  # mag
 
 PPFLAG_UNDESTRIPED = PPFLAG_UNDESTRIPED_MASTER | PPFLAG_UNDESTRIPED_SCI
+
+
+@dataclass(frozen=True)
+class SigmaCut:
+    """Signed robust sigmas from the median of the images inside every other cut; `hard`: a threshold of the metric itself."""
+
+    nsigma: float
+    hard: float | None = None
 
 
 def effective_ppflag(value: float) -> float:
@@ -347,12 +356,19 @@ def suggest_cuts(table: Table, nsigma: float = -1.0, fixed: dict[str, float] | N
 
     ``fixed`` pins a metric to a given threshold instead; `CATEGORICAL_DEFAULT_CUTS`
     supplies one for the bitmask metrics, whose distribution has no useful median.
+    A `SigmaCut` is resolved last, once, among the images inside every other cut and its own ``hard``.
     """
     pinned = {**CATEGORICAL_DEFAULT_CUTS, **THRESHOLD_DEFAULT_CUTS, **(fixed or {})}
-    cuts = {}
+    cuts, sigma_cuts = {}, {}
     for metric, direction in directions_of(table).items():
         if metric in pinned:
-            cuts[metric] = pinned[metric] if isinstance(pinned[metric], tuple) else float(pinned[metric])
+            cut = pinned[metric]
+            if isinstance(cut, SigmaCut):
+                sigma_cuts[metric] = cut
+                if cut.hard is None:
+                    continue
+                cut = cut.hard
+            cuts[metric] = cut if isinstance(cut, tuple) else float(cut)
             continue
         values = np.asarray(table[metric], dtype=float)
         finite = values[np.isfinite(values)]
@@ -361,7 +377,27 @@ def suggest_cuts(table: Table, nsigma: float = -1.0, fixed: dict[str, float] | N
         center, sigma = float(np.median(finite)), _robust_sigma(values)
         step = OFFSET_DEFAULT_CUTS.get(metric, -nsigma * sigma)
         cuts[metric] = center + step if direction == "lower" else center - step
+    table.meta["sigma_cuts"] = {}
+    inside = apply_cuts(table, cuts)
+    for metric, cut in sigma_cuts.items():
+        values = np.asarray(table[metric], dtype=float)[inside]
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            continue
+        soft = float(np.median(finite)) + cut.nsigma * _robust_sigma(values)
+        tighter = min if directions_of(table)[metric] == "lower" else max
+        cuts[metric] = soft if cut.hard is None else tighter(soft, float(cut.hard))
+        table.meta["sigma_cuts"][metric] = (cuts[metric], soft, cut)
     return cuts
+
+
+def _sigma_note(table: Table, metric: str, cut) -> str:
+    """`` (+3sigma = 2.35; hard 2.8)`` when ``cut`` is what a `SigmaCut` resolved to, else empty."""
+    applied, soft, spec = table.meta.get("sigma_cuts", {}).get(metric, (None, None, None))
+    if spec is None or cut != applied:
+        return ""
+    hard = "" if spec.hard is None else f"; hard {spec.hard:.4g}"
+    return f" ({spec.nsigma:+g}sigma = {soft:.4g}{hard})"
 
 
 def apply_cuts(table: Table, cuts: dict) -> np.ndarray:
@@ -662,6 +698,7 @@ def cut_parts(table: Table, cuts: dict, suggested: dict | None = None) -> dict[s
             shown = f"{cuts[metric][0]:.4g} <= {metric} <= {cuts[metric][1]:.4g}"
         else:
             shown = f"{metric} {'<=' if direction == 'lower' else '>='} {cuts[metric]:.4g}"
+            shown += _sigma_note(table, metric, cuts[metric])
         n, alone = rejected[metric]
         parts[metric] = f"{shown}: -{n}({alone})"
     return parts
@@ -974,11 +1011,30 @@ def select_from_table(
         if not ok:
             say("debug", f"Rejected by quality selection: {name}")
     say("info", f"Quality selection keeps {int(keep.sum())}/{len(table)} images (cuts: {cuts})")
+    for m, v in cuts.items():
+        if note := _sigma_note(table, m, v):
+            say("info", f"Sigma cut on {m}:{note}")
     rejected = rejection_counts(table, cuts)
     if rejected:
         say("info", "Rejected per cut (overlapping; 'alone' = would be kept without it): "
                     + ", ".join(f"{m} {n} ({alone} alone)" for m, (n, alone) in rejected.items()))  # fmt: skip
     return keep, cuts
+
+
+def _split_sigma(name: str, specs: list) -> tuple[float | None, list]:
+    """``[("<=", "2.8"), ("<=", "3sigma")]`` -> ``(3.0, [("<=", "2.8")])``; nsigma None when no spec is in sigmas."""
+    in_sigma = [(op, v) for op, v in specs if isinstance(v, str) and v.endswith("sigma")]
+    if not in_sigma:
+        return None, specs
+    plain = [spec for spec in specs if spec not in in_sigma]
+    op, value = in_sigma[0]
+    nsigma = _as_number(value.removesuffix("sigma"))
+    if len(in_sigma) > 1 or len(plain) > 1 or op is None or nsigma is None or any(o != op for o, _ in plain):
+        raise ValueError(
+            f'{name}: a sigma cut reads "<=3sigma" (">=-3sigma" when higher is better), alone or beside one '
+            f'threshold with the same operator, as in ["<=2.8", "<=3sigma"]'
+        )
+    return nsigma, plain or [(op, None)]
 
 
 def resolve_fixed_cuts(fixed_cuts, metrics=None, extra=None, warn=None):
@@ -989,7 +1045,9 @@ def resolve_fixed_cuts(fixed_cuts, metrics=None, extra=None, warn=None):
     name with no separate ``extra`` mapping. Plain numbers are allowed only for metrics
     that already exist; a categorical takes its bitstring. Every cut is inclusive, so ``<``
     and ``>`` are refused rather than read as ``<=`` / ``>=``. A list of a ``>=`` and a ``<=``
-    string, ``{"seeing": [">=2", "<=3"]}``, keeps both bounds. A single operator against a
+    string, ``{"seeing": [">=2", "<=3"]}``, keeps both bounds. ``"<=3sigma"`` is the median plus
+    3 robust sigmas (``">=-3sigma"``: minus) of the images inside every other cut, and beside a
+    threshold, ``{"seeing": ["<=2.8", "<=3sigma"]}``, the tighter of the two applies. A single operator against a
     known metric's direction flips it for this selection, keeping the worse side, and says
     so through ``warn`` (a callable taking the message; `warnings.warn` by default).
     """
@@ -1010,6 +1068,7 @@ def resolve_fixed_cuts(fixed_cuts, metrics=None, extra=None, warn=None):
             _refuse_strict(text)
             op = next((o for o in ("<=", ">=") if text.startswith(o)), None)
             specs.append((op, text[2:].strip() if op else item))
+        nsigma, specs = _split_sigma(name, specs)
         bounds = _interval(name, specs) if len(specs) == 2 else None
         if bounds is not None:
             if name not in known:
@@ -1020,7 +1079,7 @@ def resolve_fixed_cuts(fixed_cuts, metrics=None, extra=None, warn=None):
             raise ValueError(f'{name}: one cut, or a ">=" and a "<=" pair for both bounds, not {value!r}')
         op, spec = specs[0]
         number = _as_number(spec)
-        if number is None:
+        if number is None and (nsigma is None or spec is not None):
             raise ValueError(
                 f'{name}: cannot read {value!r}; write "{name}": "<=3.1", ">=3.1", [">=2", "<=3"] or a number'
             )
@@ -1033,7 +1092,7 @@ def resolve_fixed_cuts(fixed_cuts, metrics=None, extra=None, warn=None):
                 (warn or warnings.warn)(f"{name}: {value!r} keeps the worse side; {known[name][1]} is better")
         elif name not in known:
             raise ValueError(f'{name} is not a known metric; give it a direction, e.g. "{name}": "<={value}"')
-        numeric[name] = number
+        numeric[name] = number if nsigma is None else SigmaCut(nsigma, number)
     if declared:
         if extra is None:
             extra = declared
