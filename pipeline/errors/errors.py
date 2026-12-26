@@ -124,6 +124,10 @@ class SwarpGenericError(Exception):
     pass
 
 
+class EmptyReprojectionError(Exception):
+    """An input image has no pixel on the coadd grid."""
+
+
 class StagedCopyShortError(OSError):
     """A coadd input staged to local scratch came back shorter than its source."""
 
