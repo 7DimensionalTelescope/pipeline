@@ -10,7 +10,7 @@ from astropy.table import Table, hstack, vstack, unique
 from astropy.coordinates import SkyCoord
 from astropy.stats import SigmaClip
 
-from ..const import EGAIN_2750, FILTERS, GAIA_REF_DIR, REF_DIR, ZP_MAX_AT
+from ..const import STANDARD_APERTURE, EGAIN_GAIN2750, FILTERS, GAIA_REF_DIR, REF_DIR, ZP_MAX_AT
 from ..path.path import PathHandler
 from .const import D0_GAP, D0_SKYVAL, ESTIMATOR_MIN_BOXES
 
@@ -327,7 +327,7 @@ def get_aperture_dict(peeing: float | None, pixscale: float) -> dict:
         "APER_2": (3 * peeing, "3*SEEING APERTURE DIAMETER [pix]"),
         "APER_3": (3 / pixscale, """FIXED 3" APERTURE DIAMETER [pix]"""),
         "APER_4": (5 / pixscale, """FIXED 5" APERTURE DIAMETER [pix]"""),
-        "APER_5": (10 / pixscale, """FIXED 10" APERTURE DIAMETER [pix]"""),
+        "APER_5": (STANDARD_APERTURE / pixscale, f"""FIXED {STANDARD_APERTURE:g}" APERTURE DIAMETER [pix]"""),
     }
     return aperture_dict
 
@@ -663,7 +663,7 @@ def zp_max(filt: str, exptime, gain, egain) -> float | None:
     limit = FILTERS[filt]["zp_max"] + 2.5 * np.log10(exptime / ZP_MAX_AT["exptime"])
     if float(gain) == float(ZP_MAX_AT["gain"]):
         return limit
-    return limit - 2.5 * np.log10(egain / EGAIN_2750) if egain else None
+    return limit - 2.5 * np.log10(egain / EGAIN_GAIN2750) if egain else None
 
 
 def _zp_cards(header) -> dict:

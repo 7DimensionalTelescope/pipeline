@@ -12,3 +12,4 @@ date	nightdate	parts	wall	comment
 260104		fw	flat	new_filters
 260104		mirror	flat	optical_alignment
 260715		mirror	bias,dark,flat	snowstorm
+261129	2026-11-29	mirror	flat	filter_wheel_loose_bolt

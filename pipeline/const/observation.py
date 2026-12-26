@@ -26,9 +26,11 @@ CalibType = ["BIAS", "DARK", "FLAT"]
 available_7dt_units = [f"7DT0{unit}" if unit < 10 else f"7DT{unit}" for unit in range(1, 21)]
 PIXSCALE = 0.505  # arcsec/pixel. Default plate scale assumed prior to astrometric solving
 TARGET_PA = 0.0  # deg; commanded field rotation, the reference for PADEV
+MAX_PADEV = 10.0  # deg; tolerated PADEV
 BIAS_LEVEL = 513  # ADU
-EGAIN_2750 = 0.2562  # e-/ADU at camera GAIN 2750
+EGAIN_GAIN2750 = 0.2562  # e-/ADU at camera GAIN 2750
 DEFAULT_EXPTIME = 100.0  # s
+STANDARD_APERTURE = 10.0  # arcsec. Diameter of APER_5, the aperture of UL5_5
 NUM_MIN_CALIB = 5  # 2
 MASTERFRAME_MAX_DATE_OFFSET = 300  # days
 

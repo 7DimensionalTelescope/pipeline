@@ -17,7 +17,7 @@ storage:
   PROCESSED_DIR_2: "/balmer/data1/processed"
   TOO_PROCESSED_DIR_2: "/balmer/data1/too"
   TOO_FACTORY_DIR_2: "/balmer/data1/too_factory"
-  DISK_CHANGE_NIGHTDATE_2: "2027-01-10"
+  DISK_CHANGE_NIGHTDATE_2: "2027-03-10"
   FACTORY_AUTOCLEAN_DISKS: ["/lyman/data2"]  # a config whose factory lies under one of these is emptied after a fully successful run
 
 references:

@@ -38,6 +38,7 @@ from typing import Literal
 
 import numpy as np
 from astropy.table import Table
+from ..const.observation import MAX_PADEV
 from ..preprocess.ppflag import PPFLAG_INFORMATIONAL, PPFLAG_UNDESTRIPED_MASTER, PPFLAG_UNDESTRIPED_SCI
 from ..version import is_below_min
 
@@ -54,6 +55,7 @@ QUALITY_METRICS = (
     ("depth", ("UL5_5", "UL5_4", "UL5_3", "UL5_2", "UL5_1", "UL5_0"), "higher"),
     ("ppflag", ("PPFLAG",), "lower"),
     ("pntgdev", ("PNTGDEV",), "lower"),
+    ("padev", ("PADEV",), "lower"),
 )
 
 # same shape, but the keys are image_qa column names
@@ -63,6 +65,7 @@ IMAGE_QA_METRICS = (
     ("depth", ("ul5_5",), "higher"),
     ("ppflag", ("ppflag",), "lower"),
     ("pntgdev", ("pntgdev",), "lower"),
+    ("padev", ("padev",), "lower"),
 )
 
 # Metrics that cut but get no scatter panel: a preprocessing bitmask is a category, not a
@@ -98,7 +101,7 @@ PPFLAG_BITS = (
 CATEGORICAL_DEFAULT_CUTS = {"ppflag": 451.0}  # "1000011"
 
 # Threshold cuts pinned by default: no panel, and the legend names one only when it rejects a frame.
-THRESHOLD_DEFAULT_CUTS = {"pntgdev": 30.0}  # arcmin, 0.5 deg
+THRESHOLD_DEFAULT_CUTS = {"pntgdev": 30.0, "padev": MAX_PADEV}  # pntgdev in arcmin (0.5 deg), padev in deg
 
 # Default cuts at a fixed distance from the median toward the bad side, in place of nsigma robust sigmas.
 OFFSET_DEFAULT_CUTS = {"depth": 1.0}  # mag
@@ -978,6 +981,11 @@ def select_from_table(
     if rejected:
         say("info", "Rejected per cut (overlapping; 'alone' = would be kept without it): "
                     + ", ".join(f"{m} {n} ({alone} alone)" for m, (n, alone) in rejected.items()))  # fmt: skip
+    for m in THRESHOLD_DEFAULT_CUTS:
+        if rejected.get(m, (0, 0))[0]:
+            dropped = [str(name) for name, ok in zip(table["name"], apply_cuts(table, {m: cuts[m]})) if not ok]
+            say("warning", f"{m} {cuts_grammar(cuts, directions_of(table))[m]} drops {len(dropped)} of {len(table)} images: "
+                           + ", ".join(dropped[:5]) + (" ..." if len(dropped) > 5 else ""))  # fmt: skip
     return keep, cuts
 
 

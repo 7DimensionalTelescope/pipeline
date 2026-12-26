@@ -54,7 +54,7 @@ if TYPE_CHECKING:
         runtime_version: Any
         eval_match_radius: float
         path: dict
-        ahead_file: str
+        ahead_file: Any
         local_astref: Any
         scamp_timeout: str
         solvefield_timeout: int

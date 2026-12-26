@@ -252,7 +252,7 @@ def solve_field(
     solvefield_args: list = [],
     get_command=False,
     pixscale=0.505,
-    radius=0.2,
+    radius=1.0,
     xcol="X_IMAGE",  # column name for X (pixels)
     ycol="Y_IMAGE",  # column name for Y (pixels)
     sortcol="MAG_AUTO",  # optional column to sort by

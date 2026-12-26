@@ -98,6 +98,7 @@ class ImageQATable:
     awincrmn: Optional[float] = None
     ellipmn: Optional[float] = None
     numfrac: Optional[float] = None
+    numstar: Optional[int] = None
 
     zp_5: Optional[float] = None
     ezp_5: Optional[float] = None

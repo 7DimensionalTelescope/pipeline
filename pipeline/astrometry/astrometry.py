@@ -19,11 +19,12 @@ from contextlib import ExitStack
 
 from .. import external
 from ..const.environ import REF_DIR, ASTREF_TMPFS_DIR, FRAME_THREAD_THRESHOLD, FRAME_THREADS
-from ..const.observation import PIXSCALE, DEFAULT_EXPTIME, HEADER_KEY_MAP
+from ..const.observation import PIXSCALE, DEFAULT_EXPTIME, EGAIN_GAIN2750, HEADER_KEY_MAP, MAX_PADEV
 from ..const.sciproc import ASTROMETRY_SPEC, REJECTION_PROCESS_HEADER_KEY, SCIPROCESS_REGISTRY
 from ..errors import AstrometryError, ScampError, SolveFieldError
 from ..utils import swap_ext, add_suffix, force_symlink, time_diff_in_seconds, unique_filename, atleast_1d, collapse
 from ..utils.header import update_padded_header, reset_header, fitsrec_to_header
+from ..utils.tile import is_ris_tile, get_ris_tiles_near
 from ..services.inspection import SANITY_COMMENT, machine_reject
 from ..services.memory import MemoryMonitor
 from ..config import SciProcConfiguration
@@ -46,6 +47,8 @@ from .utils import (
     get_fov_quad,
     strip_wcs,
     get_source_num_frac,
+    get_num_stars,
+    read_xp_colors,
 )
 from .evaluation import (
     evaluate_single_wcs,
@@ -190,6 +193,11 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 AstrometryError.FileNotFound,
             )
             raise AstrometryError.FileNotFoundError(f"Input image does not exist: {missing_images[0]}")
+
+        ahead_file = self.config_node.astrometry.ahead_file
+        if ahead_file and not os.path.exists(ahead_file):  # SCAMP ignores a missing AHEAD file silently
+            self.logger.error(f"astrometry.ahead_file does not exist: {ahead_file}", AstrometryError.FileNotFound)
+            raise AstrometryError.FileNotFoundError(f"astrometry.ahead_file does not exist: {ahead_file}")
 
         self.input_images = input_images
         # self.apply_sanity_filter_and_report()  # astrometry is the starter: nothing to filter out
@@ -408,7 +416,9 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                         raise
                     image_info.logger.warning(str(e), AstrometryError.exception(e))
                     image_info.SANITY = False
-                    self._write_astrometry_sanity_rejection_to_header(image_info.image_path, fits.Header(image_info.cards))
+                    self._write_astrometry_sanity_rejection_to_header(
+                        image_info.image_path, fits.Header(image_info.cards)
+                    )
 
             if not any(image_info.sane for image_info in self.images_info):
                 self.logger.error(
@@ -459,8 +469,17 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
         Subsequent processes exclude image_info.SANITY==False input images.
         """
         idx_to_exclude = []
+        xp_colors = {}
         for i, image_info in enumerate(self.images_info):
-            image_info.set_early_qa_stats(sci_cat=image_info.prep_cat, ref_cat=self.config_node.astrometry.local_astref)
+            if image_info.filter not in xp_colors:
+                xp_colors[image_info.filter] = self._load_xp_colors(image_info)
+            image_info.set_early_qa_stats(
+                sci_cat=image_info.prep_cat,
+                ref_cat=self.config_node.astrometry.local_astref,
+                skysig=image_info.skysig,
+                exptime=image_info.exptime,
+                xp_colors=xp_colors[image_info.filter],
+            )
             flag = self.apply_qa_criteria(header=fits.Header(image_info.early_qa_cards), dtype=ASTROMETRY_SPEC.name)
             image_info.SANITY = flag  # true if nothing to check
             if not image_info.sane:
@@ -495,9 +514,32 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
             self._mirror_rejections()
             raise AstrometryError.EarlyQARejectionError("All images rejected by early QA.")
 
+    def _load_xp_colors(self, image_info: ImageInfo) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Gaia G and XP mag_<filter> of the photometric ref: the tile CSV, else the RIS tiles around the frame"""
+        obj = collapse(image_info.path.name.obj)
+        tile_cat = image_info.path.photometry.get_ref_cat(obj)
+        if is_ris_tile(obj) and os.path.exists(tile_cat):
+            ref_cats = [tile_cat]
+        else:
+            tiles = get_ris_tiles_near(image_info.racent, image_info.decent, radius=1.2)  # as aggregate_tile_refcats
+            ref_cats = [f for f in map(image_info.path.photometry.get_ref_cat, tiles) if os.path.exists(f)]
+        xp_colors = read_xp_colors(ref_cats, image_info.filter)
+        if xp_colors is None:
+            self.logger.warning(
+                f"No Gaia XP mag_{image_info.filter} reference for early QA of {obj}. Counting Gaia G as before.",
+                AstrometryError.PrerequisiteNotMet,
+            )
+        return xp_colors
+
     def _finalize_astrometry_sanity(self, image_info: ImageInfo) -> None:
         """Mark image insane if no valid main-scamp WCS solution was obtained after scamp/solve-field attempts"""
         failed = "no valid WCS solution" if image_info.invalid else "bad WCS solution" if image_info.bad else None
+        if not failed and (image_info.fit_sep_stats is None or image_info.fit_sep_stats.Q2 is None):
+            failed = "WCS solution without a fit statistic"
+            image_info.logger.warning(
+                f"No fit statistic for {os.path.basename(image_info.image_path)}: image quality suspected",
+                AstrometryError.ImageQualitySuspected,
+            )
         if failed:
             image_info.logger.info(f"SANITY F: {failed} after scamp/solve-field")
             image_info.SANITY = False
@@ -698,8 +740,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
         if not overwrite:
             # if not image_info.invalid:
             image_info.logger.debug(
-                f"ImageInfo solved_head: {image_info.solved_head}, "
-                f"rsep_stats: {type(image_info.rsep_stats)}"
+                f"ImageInfo solved_head: {image_info.solved_head}, " f"rsep_stats: {type(image_info.rsep_stats)}"
             )
 
         for _ in range(max_scamp):
@@ -1091,6 +1132,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
         scampconfig: str = None,
         scamp_args: str = None,
         scamp_preset: Literal["prep", "main"] = "main",
+        ahead: str = None,
         logger: Logger = None,
         overwrite: bool = False,
     ) -> List[str]:
@@ -1105,6 +1147,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
             scampconfig=scampconfig,
             scamp_args=scamp_args,
             scamp_preset=scamp_preset,
+            ahead=ahead,
             timeout=timeout,
             logger=logger,
             overwrite=overwrite,
@@ -1269,6 +1312,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                     scampconfig=scampconfig,
                     scamp_args=scamp_args,
                     scamp_preset=scamp_preset,
+                    ahead=self.config_node.astrometry.ahead_file,
                     timeout=timeout,
                     logger=self.logger,
                     overwrite=overwrite,
@@ -1321,6 +1365,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                         scampconfig=scampconfig,
                         scamp_args=scamp_args,
                         scamp_preset=scamp_preset,
+                        ahead=self.config_node.astrometry.ahead_file,
                         timeout=timeout,
                         logger=self.logger,
                         overwrite=overwrite,
@@ -1473,9 +1518,7 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 image_info.fov_ra, image_info.fov_dec = get_fov_quad(
                     image_info.wcs, image_info.naxis1, image_info.naxis2
                 )
-                image_info.logger.debug(
-                    f"Updated FOV polygon. RA: {image_info.fov_ra}, Dec: {image_info.fov_dec}"
-                )
+                image_info.logger.debug(f"Updated FOV polygon. RA: {image_info.fov_ra}, Dec: {image_info.fov_dec}")
             except Exception as e:
                 image_info.logger.error(
                     f"Failed to update FOV polygon for {image_info.image_path}: {e}",
@@ -1557,9 +1600,10 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
             _apply(idx, bundle)
 
         # Optional joint evaluation (internal rms)
-        if len(input_images) > 1 and isep:
-            isep_stats_list, match_stat_list = evaluate_joint_wcs([ii.matched_catalog for ii in images_info])
-            for image_info, internal_sep_stats, match_stats in zip(images_info, isep_stats_list, match_stat_list):
+        comparable = [ii for ii in images_info if len(ii.matched_catalog)]
+        if len(comparable) > 1 and isep:
+            isep_stats_list, match_stat_list = evaluate_joint_wcs([ii.matched_catalog for ii in comparable])
+            for image_info, internal_sep_stats, match_stats in zip(comparable, isep_stats_list, match_stat_list):
                 image_info.set_internal_sep_stats(internal_sep_stats)
                 image_info.set_internal_match_stats(match_stats)
 
@@ -1614,8 +1658,6 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
 
             polygon_header = polygon_info_header(image_info) if add_polygon_info else []
             qa_cards = [card for card in polygon_header if card[0] in ("PNTGDEV", "PADEV")]
-            if image_info.image_stats is not None:
-                qa_cards.append(("ELLIPMN", image_info.image_stats.ELLIPMN, None))
             failed = [
                 card[0]
                 for card in qa_cards
@@ -1626,6 +1668,12 @@ class Astrometry(BaseSetup, DatabaseHandler, Checker, RuntimeVersionMixin):
                 image_info.logger.warning(
                     f"SANITY F by {', '.join(failed)}: "
                     + ", ".join(f"{k}={v}" for k, v, _ in qa_cards)
+                    + f" ({os.path.basename(target_fits)})"
+                )
+            padev = next((card[1] for card in qa_cards if card[0] == "PADEV"), None)
+            if padev is not None and padev > MAX_PADEV:
+                image_info.logger.warning(
+                    f"Field rotated {padev:.1f} deg from the target position angle: check the camera mount"
                     + f" ({os.path.basename(target_fits)})"
                 )
 
@@ -1736,6 +1784,7 @@ class ImageInfo:
     pixscale: float  # Pixel scale [arcsec/pix]
     filter: str  # Filter
     exptime: float  # Exposure time [s]
+    egain: float  # [e-/ADU]
 
     # WCS solution
     sip_wcs: Optional[str] = field(default=None)
@@ -1776,6 +1825,7 @@ class ImageInfo:
     _internal_match_stats: Optional[dict] = field(default=None)
 
     # early qa
+    n_star: Optional[int] = field(default=None)
     num_frac: Optional[float] = field(default=None)
     n_det: Optional[int] = field(default=None)
     SANITY: Optional[bool] = field(default=True)
@@ -1867,6 +1917,7 @@ class ImageInfo:
             pixscale=pixscale,
             filter=hdr["FILTER"],
             exptime=hdr["EXPTIME"],
+            egain=hdr["EGAIN"],
             objctra=hdr.get(HEADER_KEY_MAP["ra"]),
             objctdec=hdr.get(HEADER_KEY_MAP["dec"]),
         )
@@ -1899,8 +1950,17 @@ class ImageInfo:
         self.internal_match_counts = match_stats["counts_by_group_size"]  # ex) {2: 70, 3: 180, 1: 16}
         self.internal_match_recall = match_stats["recall"]
 
-    def set_early_qa_stats(self, sci_cat: str, ref_cat: str, exptime: float = DEFAULT_EXPTIME):
+    def set_early_qa_stats(
+        self,
+        sci_cat: str,
+        ref_cat: str,
+        skysig: float,
+        exptime: float = DEFAULT_EXPTIME,
+        xp_colors: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    ):
         """sets self.early_qa_cards"""
+        self.n_star = get_num_stars(sci_cat)
+        self.logger.info(f"Early QA: NUMSTAR = {self.n_star}")
         if not ref_cat:
             self.logger.error("No refcat to perform early QA. Skipping...")
             return
@@ -1910,8 +1970,6 @@ class ImageInfo:
 
         with open(os.path.join(REF_DIR, "zeropoints.json"), "r") as f:
             zp_per_filter = json.load(f)
-        with open(os.path.join(REF_DIR, "depths.json"), "r") as f:
-            depths_per_filter = json.load(f)  # The depths are for 100s exposures
         if self.filter in zp_per_filter:
             zp = zp_per_filter[self.filter]
         else:
@@ -1920,21 +1978,20 @@ class ImageInfo:
                 f"Filter {self.filter} not in zeropoints.json for early QA. Using default: {zp}.",
                 exception=AstrometryError.PrerequisiteNotMet,
             )
-        if self.filter in depths_per_filter:
-            depth = depths_per_filter[self.filter]
-        else:
-            depth = depths_per_filter["unknown"]
+        # exptime correction
+        zp = zp + 2.5 * np.log10(exptime / DEFAULT_EXPTIME)
+        # camera gain and binning correction
+        zp = zp - 2.5 * np.log10(self.egain / EGAIN_GAIN2750)
+
+        self.num_frac, self.n_det, depth, color_frac = get_source_num_frac(
+            sci_cat, ref_cat, sci_zp=zp, skysig=skysig, pixscale=self.pixscale, xp_colors=xp_colors
+        )
+        if xp_colors is not None and color_frac is None:
             self.logger.warning(
-                f"Filter {self.filter} not in depths.json for early QA. Using default: {depth}.",
+                f"No Gaia XP star brighter than {depth:.2f} in G or mag_{self.filter}. Early QA counts Gaia G as before.",
                 exception=AstrometryError.PrerequisiteNotMet,
             )
-        # exptime correction
-        depth = depth + 1.25 * np.log10(exptime / DEFAULT_EXPTIME)
-        # safety margin
-        depth = depth - 0.5
-
-        self.num_frac, self.n_det = get_source_num_frac(sci_cat, ref_cat, sci_zp=zp, depth=depth)
-        self.logger.info(f"Early QA: NUMFRAC = {self.num_frac}")
+        self.logger.info(f"Early QA: NUMFRAC = {self.num_frac} (depth {depth:.2f}, XP color fraction {color_frac})")
         return
 
     @property
@@ -1948,6 +2005,7 @@ class ImageInfo:
         ]
         if self.SANITY is False:
             cards.append((REJECTION_PROCESS_HEADER_KEY, ASTROMETRY_SPEC.name, "Sci-process that set SANITY to False"))
+        cards.append(("NUMSTAR", self.n_star, "Detections SCAMP can fit"))
         cards.append(("NUMFRAC", self.num_frac, "Source number fraction vs Gaia expected"))
         return cards
 

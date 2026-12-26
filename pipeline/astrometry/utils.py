@@ -12,7 +12,7 @@ from astropy.coordinates import SkyCoord, SkyOffsetFrame, Angle
 
 from ..path import NameHandler
 from ..const import REF_DIR
-from ..const.observation import TARGET_PA
+from ..const.observation import TARGET_PA, STANDARD_APERTURE
 
 
 def read_text_header(file: str, sep="\n"):
@@ -308,7 +308,7 @@ def field_rotation(wcs: WCS) -> float:
     Returns:
         - counterclockwise rotation angle from the North in degrees
     """
-    ((cd1_1, cd1_2), (cd2_1, cd2_2)) = wcs.wcs.cd
+    (cd1_1, cd1_2), (cd2_1, cd2_2) = wcs.wcs.cd
     return np.degrees(np.arctan2(cd2_1, cd2_2))
 
 
@@ -319,7 +319,7 @@ def is_flipped(wcs: WCS) -> bool:
     but the stacked images are not.
     """
 
-    ((cd1_1, cd1_2), (cd2_1, cd2_2)) = wcs.wcs.cd
+    (cd1_1, cd1_2), (cd2_1, cd2_2) = wcs.wcs.cd
     determinant = cd1_1 * cd2_2 - cd1_2 * cd2_1
     return np.sign(determinant) > 0
 
@@ -563,9 +563,48 @@ def get_num_sources(
     return len(catalog)
 
 
-def get_source_num_frac(sci_cat: str, local_astref: str, sci_zp, depth: float = 17.0, SCI_TO_REF_AREA_RATIO=0.5):
+def read_xp_colors(ref_cats: list[str], filt: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Gaia G and XP synthetic mag_<filt> of the photometric ref catalogs; None without the column or catalogs"""
+    import pandas as pd
+
+    mag_key = f"mag_{filt}"
+    tables = [
+        pd.read_csv(f, usecols=["phot_g_mean_mag", mag_key])
+        for f in ref_cats
+        if mag_key in pd.read_csv(f, nrows=0).columns
+    ]
+    if not tables:
+        return None
+    table = pd.concat(tables)
+    return table["phot_g_mean_mag"].to_numpy(), table[mag_key].to_numpy()
+
+
+def xp_color_fraction(g_mag: np.ndarray, filt_mag: np.ndarray, depth: float, max_depth: float = 17.0) -> float | None:
+    """N(mag_<filt> < depth) / N(G < depth); None when either count is zero"""
+    depth = min(depth, max_depth)  # the XP tables end at G = 17.65
+    n_g, n_filt = np.sum(g_mag < depth), np.sum(filt_mag < depth)
+    if n_g == 0 or n_filt == 0:
+        return None
+    return n_filt / n_g
+
+
+def get_source_num_frac(
+    sci_cat: str,
+    local_astref: str,
+    sci_zp: float,
+    skysig: float,
+    pixscale: float,
+    xp_colors: tuple[np.ndarray, np.ndarray] | None = None,
+    SCI_TO_REF_AREA_RATIO=0.5,
+):
     """The value of SCI_TO_REF_AREA_RATIO is hard-coded. It is the ratio of science image area / reference image area"""
     from ..const.observation import IMAGE_SIZE_X, IMAGE_SIZE_Y
+    from ..photometry.utils import limitmag
+
+    # UL5_5 of this sky noise under sci_zp
+    depth = limitmag(5, sci_zp, STANDARD_APERTURE / pixscale, skysig, 1.0)
+    # safety margin
+    depth = depth - 0.5
 
     sci_num_sources = get_num_sources(
         sci_cat,
@@ -577,8 +616,19 @@ def get_source_num_frac(sci_cat: str, local_astref: str, sci_zp, depth: float = 
         image_size_y=IMAGE_SIZE_Y,
     )
     ref_num_sources = get_num_sources(local_astref, depth=depth, mag_key="phot_g_mean_mag")
+    # expected count in the frame's filter: Gaia G count scaled by the field's XP color fraction
+    color_frac = xp_color_fraction(*xp_colors, depth) if xp_colors is not None else None
+    expected = SCI_TO_REF_AREA_RATIO * ref_num_sources * (color_frac or 1.0)
 
-    return sci_num_sources / (SCI_TO_REF_AREA_RATIO * ref_num_sources), sci_num_sources
+    return (sci_num_sources / expected if expected else None), sci_num_sources, depth, color_frac
+
+
+def get_num_stars(catalog: str, min_sn: float = 10.0, max_se_flag: int = 3) -> int:
+    """detections SCAMP can fit: SN_THRESHOLDS and ASTR_FLAGSMASK of ref/scamp_7dt_*.config"""
+    catalog = Table.read(catalog, hdu=2)
+    flux, fluxerr = catalog["FLUX_AUTO"], catalog["FLUXERR_AUTO"]
+    usable = catalog["FLAGS"] <= max_se_flag
+    return int(np.sum(usable & (fluxerr > 0) & (flux >= min_sn * fluxerr)))
 
 
 def get_plateau_end(flags: Table.Column, w=15, thr=0.5) -> int:

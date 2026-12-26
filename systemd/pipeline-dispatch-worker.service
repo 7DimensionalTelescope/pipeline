@@ -46,5 +46,8 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=pipeline-dispatch-worker
 
+# Resource limits
+LimitNOFILE=65536
+
 [Install]
 WantedBy=multi-user.target
