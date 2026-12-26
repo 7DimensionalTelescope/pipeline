@@ -645,7 +645,28 @@ class SwarpMixin:
             self.config_node.imcoadd.bkg_rms_images = None
         self._manifest_flush()
         self.logger.info(f"Fused weight+interp completed in {time_diff_in_seconds(st)} seconds")
-        return self._record_resampled_products(interp_images)
+        resampled = self._record_resampled_products(interp_images)
+        self._check_reprojection_overlap(input_images, resampled)
+        return resampled
+
+    def _check_reprojection_overlap(self, input_images: list[str], resampled: list[str]) -> None:
+        """Raise when SWarp put no pixel of an input on the coadd grid."""
+
+        def has_pixels(data):
+            return bool(np.any(np.isfinite(data) & (data != 0)))
+
+        empty = []
+        for single, path in zip(input_images, resampled):
+            with fits.open(path, memmap=True) as hdul:
+                data = hdul[0].data
+                if not (has_pixels(data[data.shape[0] // 2]) or has_pixels(data)):
+                    empty.append(get_basename(single))
+        if empty:
+            msg = f"{len(empty)} of {len(resampled)} input(s) have no pixel on the coadd grid centered at {self.center}"
+            self.logger.error(f"{msg}: {empty}", self._process_error.EmptyReprojectionError)
+            raise self._process_error.EmptyReprojectionError(
+                f"{msg}, e.g. {empty[:3]}; check the pointing of the inputs"
+            )
 
     def coadd_with_swarp(self, input_images: list[str] | None = None, swarp_options_override: list[str] = []) -> str:
         """Legacy routine: SWarp reprojects and coadds in one run."""
