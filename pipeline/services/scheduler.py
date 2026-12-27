@@ -138,6 +138,7 @@ class Scheduler:
         overwrite_schedule=False,
         db_path=None,
         link_crossfilter=True,
+        crossfilter_affinity=True,
         **kwargs,
     ):
         self._db_path = db_path or SCHEDULER_DB_PATH
@@ -146,6 +147,7 @@ class Scheduler:
         self.overwrite_schedule = overwrite_schedule
         self.skipped_duplicates = []
         self._link_crossfilter = link_crossfilter
+        self._crossfilter_affinity = crossfilter_affinity
 
         self._kwargs = kwargs
         self._claim_tick = 0
@@ -155,7 +157,7 @@ class Scheduler:
             self._schedule = None
             self._connection_check()
             if schedule is not None:
-                self._save_table_to_db(self._validate_and_get_table(schedule), link_crossfilter)
+                self._save_table_to_db(self._validate_and_get_table(schedule), link_crossfilter, crossfilter_affinity)
             # Initialize processing_preprocess from database
             self.processing_preprocess = 0
         else:
@@ -190,10 +192,12 @@ class Scheduler:
         crossfilter_processes=None,
         extra_kwargs=None,
         link_crossfilter=True,
+        crossfilter_affinity=True,
         dispatch=None,
         **kwargs,
     ):
-        """Scheduler from config paths; extra_kwargs plain flags, never JSON; link_crossfilter; dispatch owner host."""
+        """Scheduler from config paths; extra_kwargs plain flags, never JSON; link_crossfilter; crossfilter_affinity=False
+        lets any host claim each parent of a white; dispatch owner host."""
         import copy
         from ..path.name import NameHandler
 
@@ -263,6 +267,7 @@ class Scheduler:
             use_system_queue=use_system_queue,
             overwrite_schedule=overwrite_schedule,
             link_crossfilter=link_crossfilter,
+            crossfilter_affinity=crossfilter_affinity,
             **kwargs,
         )
 
@@ -938,8 +943,10 @@ class Scheduler:
     def __add__(self, other):
         self.skipped_duplicates = []
         hold = other._link_crossfilter if isinstance(other, Scheduler) else True
+        affinity = other._crossfilter_affinity if isinstance(other, Scheduler) else True
         if self.use_system_queue:
-            self._save_table_to_db(other.schedule.copy() if isinstance(other, Scheduler) else other.copy(), hold)
+            table = other.schedule.copy() if isinstance(other, Scheduler) else other.copy()
+            self._save_table_to_db(table, hold, affinity)
             return self._get_table_from_db()
 
         current_table = self.schedule
@@ -2150,7 +2157,7 @@ class Scheduler:
             cursor.execute(f"SELECT {self._SELECT_COLUMNS} FROM scheduler {self._ORDER_BY}")
             return self._rows_to_table(cursor.fetchall())
 
-    def _save_table_to_db(self, table, link_crossfilter=True):
+    def _save_table_to_db(self, table, link_crossfilter=True, crossfilter_affinity=True):
         """Save astropy Table to SQLite database. If data exists, append instead of overwriting."""
         self.skipped_duplicates = []
         # Check if table is empty
@@ -2203,6 +2210,7 @@ class Scheduler:
                             offset,
                             link_crossfilter,
                             watermark=watermark,
+                            affinity=crossfilter_affinity,
                         )
                         cursor.execute(
                             'DELETE FROM scheduler WHERE "index" IN (SELECT value FROM json_each(?))',
@@ -2294,6 +2302,7 @@ class Scheduler:
                             held=held,
                             watermark=watermark,
                             ignored=ignored,
+                            affinity=crossfilter_affinity,
                         )
                         cursor.executemany(
                             'UPDATE scheduler SET dependent_idx = ? WHERE "index" = ?',
@@ -2349,6 +2358,8 @@ class Scheduler:
                         dependent_idx = [int(idx) for idx in dependent_idx]
                     dependent_idx_json = json.dumps(dependent_idx) if dependent_idx else None
                     group_idx = self._group_index(row["index"], row["config_type"], dependent_idx, config_types)
+                    if not crossfilter_affinity and config_type != CONFIG_TYPE_CROSSFILTER:
+                        group_idx = None
 
                     pid = row.get("pid") if "pid" in row.colnames else 0
                     dispatch = row.get("dispatch") if "dispatch" in row.colnames else ""
@@ -2409,7 +2420,9 @@ class Scheduler:
             and (int(row["index"]) in named or not kept.isdisjoint(map(int, row["dependent_idx"] or [])))
         }
 
-    def _overwrite_plan(self, existing, table, config_types, base, hold, held=None, watermark=None, ignored=None):
+    def _overwrite_plan(
+        self, existing, table, config_types, base, hold, held=None, watermark=None, ignored=None, affinity=True
+    ):
         """overwrite_schedule: keep, or kill and replace at a fresh index; links carried and re-pointed; recount."""
 
         def legit(parent, child):
@@ -2555,7 +2568,7 @@ class Scheduler:
         for index, row in new.items():
             group = self._group_index(index, row["config_type"], links[index], types)
             owner = owners.get(group, set())
-            if row["dispatch"] or not owner:
+            if row["dispatch"] or not owner or not (affinity or row["config_type"] == CONFIG_TYPE_CROSSFILTER):
                 continue
             # several owners: the old row's own host if it is one of them, else unclaimed and warned
             mine = [
