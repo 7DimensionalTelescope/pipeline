@@ -207,7 +207,11 @@ class NameHandler:
         # an "extension" that begins with a digit is a fractional exptime (dark_0.1s_...), not an extension
         self.ext = ["" if ext[1:2].isdigit() else ext for ext in (os.path.splitext(b)[1] for b in self.basename)]
         self.stem = [b[: len(b) - len(ext)] for b, ext in zip(self.basename, self.ext)]
-        frames = [i for i, ext in enumerate(self.ext) if ext != ".yml"]
+        is_config = [
+            ext == ".yml" or (ext in ("", ".log", ".txt") and self._is_config_stem(stem))
+            for stem, ext in zip(self.stem, self.ext)
+        ]
+        frames = [i for i, config in enumerate(is_config) if not config]
         registered_gains = [None] * len(self.abspath)
         if use_db_unified_names and frames:
             unified_basenames, gains = unified_names_from_paths([self.abspath[i] for i in frames], with_gain=True)
@@ -234,9 +238,9 @@ class NameHandler:
         # lapse("for type hint construction")
 
         self.type = []
-        for i, (parts, stem, ext, type_hint) in enumerate(zip(self.parts, self.stem, self.ext, type_hints)):
+        for i, (parts, stem, type_hint) in enumerate(zip(self.parts, self.stem, type_hints)):
             # config
-            if ext == ".yml":
+            if is_config[i]:
                 self.type.append(self._detect_config_type(parts))
                 # a config stem names its night, so the search may run past the directory (an image's date token is not one)
                 self.nightdate[i] = get_nightdate(self.input[i], use_dirname=False)
@@ -281,7 +285,7 @@ class NameHandler:
                     parsed = (None,) * 9
                 unit, date, hms, obj, filte, nbin, exptime, gain, camera = parsed
             else:
-                unit, date, hms, obj, filte, nbin, exptime, gain, camera = parsing_func(parts)
+                unit, date, hms, obj, filte, nbin, exptime, gain, camera = parsing_func(parts, **parser_kwargs)
 
             units.append(unit)
             hmses.append(hms)
@@ -296,7 +300,7 @@ class NameHandler:
             if nightdate:
                 pass
                 # date = add_half_day(nightdate)  # this can mutate the true date crossing midnight
-            elif date is not None and typ.kind != const.NAME_TYPE_STABLE:
+            elif date is not None and typ.kind != const.NAME_TYPE_STABLE and not typ.is_config:
                 nightdate = subtract_half_day(date + "_" + hms if hms is not None else date)  # hms None for masters
                 self.nightdate[i] = nightdate
             dates.append(date)
@@ -365,6 +369,19 @@ class NameHandler:
             return os.path.exists(self.abspath)
         else:
             return [os.path.exists(p) for p in self.abspath]
+
+    @staticmethod
+    def _is_config_stem(stem: str) -> bool:
+        """Stem of a log, a comments file or a bare name: a config has a nightdate or filter token and no token of an image."""
+        parts = stem.split("_")
+        if get_nightdate(parts[0]):
+            # {nightdate}_{unit}
+            return len(parts) > 1
+        prefixes = ("BIAS", "DARK", "FLAT", "LIGHT", "bias", "dark", "bpmask", "flat") + const.STABLE_TYPES
+        if stem.startswith(prefixes) or "coadd" in parts or any(p[:3] == "7DT" and p[3:5].isdigit() for p in parts):
+            return False
+        known = set(const.ALL_FILTERS) | {const.WHITE_FILTER}
+        return any(p in known or get_nightdate(p) for p in parts[1:])
 
     @staticmethod
     def _detect_config_type(parts: list[str]) -> "NameType":
@@ -630,6 +647,8 @@ class NameHandler:
             hms = parts[2]
             obj = "_".join(parts[3:-4])  # for objects containing "_"
             filt = parts[-4]
+            if not obj:  # a unified bias or dark name has no filter token
+                obj, filt = filt, None
             nb = strip_binning(parts[-3])
             exptime = strip_exptime(parts[-2])
             # parts[-1] is the file numbering. e.g., 0001
@@ -744,7 +763,9 @@ class NameHandler:
                     continue
             if parsed is None:
                 # no unit token (e.g. suffixed multi-epoch coadd names): unit undefined
-                parsed = (None, None, None, parts[0], parts[1] if len(parts) > 1 else None, nb, None, gain, camera)
+                k = NameHandler._config_filter_index(parts)
+                filt = parts[k] if len(parts) > k else None
+                parsed = (None, None, None, "_".join(parts[:k]), filt, nb, None, gain, camera)
             unit, date, hms, obj, filt, nb, exptime, gain, camera = parsed
 
         return unit, date, hms, obj, filt, nb, exptime, gain, camera
@@ -1040,11 +1061,11 @@ class NameHandler:
     def _parse_master(parts):
         # returns (unit, date, hms, obj, filter, n_binning, exptime)
         obj = parts[0]
-        if len(parts) == 6:  # bias
+        if obj.startswith(const.NAME_TYPE_BIAS):  # bias
             offset = 1
-        elif len(parts) == 7:  # dark, flat
+        else:  # dark, flat
             offset = 0
-        else:
+        if len(parts) < 7 - offset:
             raise ValueError(f"Unidentified number of underscore-delimited masterframe parts: {len(parts)}")
 
         exptime = None

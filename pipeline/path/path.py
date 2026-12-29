@@ -256,6 +256,13 @@ class PathHandler(AutoMkdirMixin, AutoCollapseMixin):
                     if const.TOO_PROCESSED_DIR in input_file:
                         self._is_too_vectorized[i] = True
 
+                if typ.is_config:
+                    too_roots = tuple(
+                        os.path.join(d, "") for d in (const.TOO_PROCESSED_DIR, const.TOO_PROCESSED_DIR_2) if d
+                    )
+                    if typ.is_too or input_file.startswith(too_roots):
+                        self._is_too_vectorized[i] = True
+
                 # TODO: other types are not handled yet
 
     def __getattr__(self, name):
@@ -505,13 +512,18 @@ class PathHandler(AutoMkdirMixin, AutoCollapseMixin):
             else:
                 current_nightdate = nightdate or date.today().strftime("%Y-%m-%d")
 
+            typ = self._get_namehandler_property_at_index("type", i)
+
+            if settings.is_pipeline and typ.is_config:
+                run = dc_replaces(settings, is_too=self._is_too_vectorized[i])
+                self._top_dirs.append(self.top_dirs(nightdate, run) if nightdate else TopDirs(None, None, None))
+                continue
+
             if settings.is_pipeline:
                 self._top_dirs.append(self.top_dirs(current_nightdate, settings))
                 continue
 
             # User mode dispatch
-            typ = self._get_namehandler_property_at_index("type", i)
-
             # Masterframe disk: system unless caller pinned working_dir (self-contained)
             mf = str(settings.working_dir) if settings.working_dir else self._system_masterframe(current_nightdate)
 
@@ -719,8 +731,14 @@ class PathHandler(AutoMkdirMixin, AutoCollapseMixin):
             # unit = self._get_property_at_index("unit", i)
             # date = self._get_property_at_index("date", i)
             nightdate = self._get_namehandler_property_at_index("nightdate", i)
+            typ = self._get_namehandler_property_at_index("type", i)
+            if typ.is_config:
+                yml_basenames.append(self._get_namehandler_property_at_index("stem", i) + ".yml")
+                continue
 
-            stem_keys = [obj, filte] if self.settings.is_multi_epoch else [obj, filte, nightdate]
+            # a unified bias or dark name has no filter
+            target = [obj] if filte is None and typ.kind == const.NAME_TYPE_RAW else [obj, filte]
+            stem_keys = target if self.settings.is_multi_epoch else target + [nightdate]
             if self.settings.config_suffix:
                 stem_keys = stem_keys + [str(self.settings.config_suffix)]
             yml_stem = "_".join(stem_keys)
@@ -778,10 +796,11 @@ class PathHandler(AutoMkdirMixin, AutoCollapseMixin):
         self._metadata_dir = []
         self._resolved_files = []  # Single source of truth for the full path
 
-        output_parents, factory_parents, masterframe_parents = (
+        output_parents, factory_parents, masterframe_parents, preproc_output_dirs = (
             self._output_parent_dir,
             self._factory_parent_dir,
             self._masterframe_parent_dir,
+            self._preproc_output_dir,
         )
         for i in range(len(self._input_files)):
             # Get properties for this specific file
@@ -809,12 +828,13 @@ class PathHandler(AutoMkdirMixin, AutoCollapseMixin):
             if typ.kind == const.NAME_TYPE_RAW:
                 if self.is_pipeline:
                     # Within pipeline processing
-                    relative_path = os.path.join(nightdate, obj, filte)
+                    target = os.path.join(obj, filte or "").rstrip(os.sep)  # a unified bias or dark name has no filter
+                    relative_path = os.path.join(nightdate, target)
                     output_dir = os.path.join(output_parents[i], relative_path)
 
                     self._factory_dir.append(os.path.join(factory_parents[i], relative_path))
                     self._single_dir.append(os.path.join(output_dir, SINGLES_DIRNAME))
-                    self._coadd_dir.append(os.path.join(const.COADD_DIR, obj, filte))
+                    self._coadd_dir.append(os.path.join(const.COADD_DIR, target))
                     self._metadata_dir.append(os.path.join(output_parents[i], nightdate))
                 else:
                     # User mode: anchor at working_dir or cwd (set in select_output_dir)
@@ -888,6 +908,29 @@ class PathHandler(AutoMkdirMixin, AutoCollapseMixin):
                 self._daily_coadd_dir.append(None)
                 self._subtracted_dir.append(None)
                 self._resolved_files.append(self._stable_frame(typ.image_type, unit, basename))
+            elif typ.is_config and self.is_pipeline:
+                if typ.kind == const.CONFIG_TYPE_PREPROCESS:
+                    output_dir = preproc_output_dirs[i]
+                    figure_dir = os.path.join(self._masterframe_dir[i], FIGURES_DIRNAME)
+                else:
+                    output_dir = (
+                        os.path.join(output_parents[i], nightdate, obj, filte)
+                        if nightdate
+                        else os.path.join(const.COADD_DIR, obj, filte)
+                    )
+                    figure_dir = os.path.join(output_dir, FIGURES_DIRNAME)
+                self._output_dir.append(output_dir)
+                self._figure_dir.append(figure_dir)
+                self._factory_dir.append(None)
+                self._single_dir.append(None)
+                self._coadd_dir.append(None)
+                self._metadata_dir.append(None)
+                self._daily_coadd_dir.append(None)
+                self._subtracted_dir.append(None)
+                resolved = os.path.join(output_dir, basename)
+                if os.path.isabs(self.name.input[i]) and self._input_files[i] != resolved:
+                    raise ValueError(f"Misplaced config {self._input_files[i]}: predicted {resolved}")
+                self._resolved_files.append(resolved)
             else:
                 raise ValueError(f"Unrecognized input type for {self._input_files[i]}: {typ}")
 
