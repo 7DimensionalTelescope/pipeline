@@ -1166,6 +1166,7 @@ def select_ingredients(
     nsigma: float = -1.0,
     save: bool = False,
     logger=None,
+    config_suffix: str | None = None,
 ) -> dict[str, tuple[list[str], dict[str, str]]]:
     """One object against its raw budget: status per frame, cuts per filter, kept images, ImCoadd's figures; one joint figure."""
     import matplotlib.pyplot as plt
@@ -1241,16 +1242,19 @@ def select_ingredients(
     for group, chosen, keep, kept, singles in drawn:
         out_path = None
         if save and singles:
-            ph = PathHandler(kept or singles, is_pipeline=True, is_multi_epoch=True)
+            ph = PathHandler(kept or singles, is_pipeline=True, is_multi_epoch=True, config_suffix=config_suffix)
             stem = os.path.splitext(os.path.basename(collapse(ph.sciproc_output_yml, force=True)))[0]
             out_path = os.path.join(collapse(ph.figure_dir, force=True), f"{stem}_imcoadd_selection.jpg")
         fig = plot_selection(group, chosen, keep, out_path=out_path)
         fig.canvas.draw()
         rendered.append(np.asarray(fig.canvas.buffer_rgba()))
         plt.close(fig)
-    joint_path = (
-        os.path.join(os.path.dirname(ph._coadd_dir[0]), f"{obj}_imcoadd_selection.jpg") if ph is not None else None
-    )
+    joint_path = None
+    if ph is not None:
+        joint_stem = "_".join(filter(None, [obj, str(config_suffix or "").strip("_")]))
+        joint_path = os.path.join(os.path.dirname(ph._coadd_dir[0]), f"{joint_stem}_imcoadd_selection.jpg")
+        if not config_suffix and os.path.exists(joint_path):
+            say("warning", f"Replacing {joint_path} and its per-filter figures; config_suffix keeps a version apart")
     _joint_figure(rendered, out_path=joint_path)
     return selection
 
